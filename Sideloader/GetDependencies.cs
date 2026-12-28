@@ -26,10 +26,11 @@ namespace AndroidSideloader
             var currentAccessedWebsite = "";
             try
             {
-                if (!File.Exists("Sideloader Launcher.exe"))
+                if (!Integrity.VerifySha256("Sideloader Launcher.exe", Integrity.GetPinnedSha256("Sideloader Launcher.exe")))
                 {
+                    if (File.Exists("Sideloader Launcher.exe")) File.Delete("Sideloader Launcher.exe");
                     currentAccessedWebsite = "github";
-                    _ = Logger.Log($"Missing 'Sideloader Launcher.exe'. Attempting to download from {currentAccessedWebsite}");
+                    _ = Logger.Log($"Missing or invalid 'Sideloader Launcher.exe'. Attempting to download from {currentAccessedWebsite}");
                     DownloadVerified(client, $"https://github.com/{MainForm.repo}/raw/{MainForm.dependency_branch}/Sideloader%20Launcher.exe", "Sideloader Launcher.exe", "Sideloader Launcher.exe");
                     _ = Logger.Log($"'Sideloader Launcher.exe' download successful");
                 }
