@@ -246,6 +246,7 @@
     <Compile Include="Utilities\ChunkedDownloader.cs" />
     <Compile Include="Utilities\DnsHelper.cs" />
     <Compile Include="Utilities\FileSystemUtilities.cs" />
+    <Compile Include="Utilities\IntegrityVerifier.cs" />
     <Compile Include="Utilities\Logger.cs" />
     <Compile Include="QuestForm.cs">
       <SubType>Form</SubType>
