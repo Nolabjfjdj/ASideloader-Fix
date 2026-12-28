@@ -22,6 +22,8 @@ namespace AndroidSideloader.Utilities
         private static readonly Dictionary<string, string> PinnedSha256 = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             // GitHub repo files
+            { "Rookie Offline.cmd",       "7dd245a6267a6d9500ee6b13a29fbdd80cef9a020162c0e24a228558c58fa092" },
+            { "CleanupInstall.cmd",        "b3ac3dc1f31fc857a53a5670740eb9666682f03b0552eb1e4ae4e48a51ddc259" },
             { "Sideloader Launcher.exe", "98bc8cf1c6a59ef70d6431e1e92887984e5b21c8fbc85b4ad23ccc70589c4b1f" },
             { "dependencies.7z",         "0ebbd8178e90420402eca657d10216dc8d707fd89401eaa59d39decc5585a6b4" },
             { "runtimes.7z",             "b613ff8d4fe859c73c8cd2d4dae19aa97a2e0ef43e507c3f005ddbc305e480c8" },
