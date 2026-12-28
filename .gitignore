@@ -1,5 +1,6 @@
 *.pdb
 *.xml
+!FodyWeavers.xml
 *.xsd
 AndroidSideloader.csproj.user
 .env
@@ -7,3 +8,11 @@ AndroidSideloader.csproj.user
 .vs/
 bin/
 packages/
+
+build.cmd
+.env.example
+
+# Legacy embedded-credentials file (now generated into the intermediate folder at build time)
+Properties/ApiKey.cs
+
+CLAUDE.md

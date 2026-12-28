@@ -31,7 +31,9 @@ namespace AndroidSideloader
     public partial class MainForm : Form
     {
         public static string repo = "nerdunit/androidsideloader"; // GitHub repo
-        public static string repo_branch = "master"; // GitHub branch
+        public static string repo_branch = "master"; // GitHub branch: update check and codenames
+        // Branch the runtime dependencies come from. A pre-release pins hashes for files that may not be on master yet.
+        public static string dependency_branch => string.IsNullOrEmpty(Updater.PreRelease) ? repo_branch : $"beta/{Updater.LocalVersion}";
 #if DEBUG
         public static bool debugMode = true;
         public bool DeviceConnected;
@@ -108,8 +110,17 @@ namespace AndroidSideloader
         public static bool hasUploadConfig = false;
         public static bool UsingPublicConfig = false;
         public static bool enviromentCreated = false;
-        public static PublicConfig PublicConfigFile;
-        public static string PublicMirrorExtraArgs = GetPublicMirrorArgs();
+        private static PublicConfig _publicConfigFile;
+        // Setting it tells MirrorKeyProvider, which drops the cached key when the config changes.
+        public static PublicConfig PublicConfigFile
+        {
+            get => _publicConfigFile;
+            set
+            {
+                _publicConfigFile = value;
+                MirrorKeyProvider.SetActiveConfig(value);
+            }
+        }
         public static string storedIpPath;
         public static string aaptPath;
         private System.Windows.Forms.Timer _debounceTimer;
@@ -384,32 +395,6 @@ namespace AndroidSideloader
         public static bool updatesNotified = false;
         public static string backupFolder;
 
-        private static string GetPublicMirrorArgs()
-        {
-            string apiKey = null;
-            try
-            {
-                var assembly = Assembly.GetExecutingAssembly();
-                foreach (var metadata in assembly.GetCustomAttributes<AssemblyMetadataAttribute>())
-                {
-                    if (metadata.Key == "API_KEY" && !string.IsNullOrWhiteSpace(metadata.Value))
-                    {
-                        apiKey = metadata.Value;
-                        break;
-                    }
-                }
-            }
-            catch { }
-
-            if (string.IsNullOrWhiteSpace(apiKey))
-            {
-                Logger.Log("WARNING: API_KEY not embedded at build time. Public mirror will not work.", LogLevel.WARNING);
-                apiKey = "<YOUR-KEY>";
-            }
-
-            return $" --tpslimit 1.0 --tpslimit-burst 3 --header \"X-API-Key: {apiKey}\"";
-        }
-
         private static void KillAdbProcesses()
         {
             try
@@ -440,16 +425,22 @@ namespace AndroidSideloader
         {
             _ = Logger.Log("Starting AndroidSideloader Application");
 
-            // Hard kill any lingering adb.exe instances to avoid port/handle conflicts
-            KillAdbProcesses();
-
-            // ADB initialization in background
+            // ADB initialization in background. A running adb server is reused rather than killed,
+            // so a wireless (adb connect) session and other tools' adb servers survive; adb restarts
+            // the server by itself on a version mismatch. Only a server that won't start is killed.
             _adbInitTask = Task.Run(() =>
             {
-                _ = Logger.Log("Attempting to Initialize ADB Server");
+                _ = Logger.Log("Initializing ADB server (reusing a running one)");
                 if (File.Exists(Path.Combine(Environment.CurrentDirectory, "platform-tools", "adb.exe")))
                 {
-                    _ = ADB.RunAdbCommandToString("start-server");
+                    ProcessOutput started = ADB.RunAdbCommandToString("start-server");
+                    if (started.Error.Contains("timed out") || started.Error.Contains("cannot connect to daemon")
+                        || started.Error.Contains("failed to start daemon"))
+                    {
+                        _ = Logger.Log("ADB server did not start; killing adb processes and retrying", LogLevel.WARNING);
+                        KillAdbProcesses();
+                        _ = ADB.RunAdbCommandToString("start-server");
+                    }
                 }
             });
 
@@ -565,15 +556,13 @@ namespace AndroidSideloader
                         {
                             // Config file is structurally valid — test if server is reachable
                             string hostname = null;
-                            string baseUri = config.BaseUri;
-                            if (!baseUri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-                                !baseUri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                            {
-                                baseUri = "https://" + baseUri;
-                            }
-                            if (Uri.TryCreate(baseUri, UriKind.Absolute, out Uri uri))
+                            if (MirrorKeyProvider.IsValidMirrorUri(config.BaseUri, out Uri uri))
                             {
                                 hostname = uri.Host;
+                            }
+                            else
+                            {
+                                Logger.Log($"public.json baseUri must be an https:// URL ({config.BaseUri}); showing the startup dialog", LogLevel.WARNING);
                             }
 
                             if (!string.IsNullOrEmpty(hostname))
@@ -807,8 +796,8 @@ namespace AndroidSideloader
                 changeTitle("Connecting to device...");
                 if (!string.IsNullOrEmpty(settings.IPAddress))
                 {
-                    string path = Path.Combine(Environment.CurrentDirectory, "platform-tools", "adb.exe");
-                    ProcessOutput wakeywakey = ADB.RunCommandToString($"\"{path}\" shell input keyevent KEYCODE_WAKEUP", path);
+                    // Deliberately no -s: this is how "more than one device" is detected
+                    ProcessOutput wakeywakey = GeneralUtilities.RunProcess(ADB.adbFilePath, "shell input keyevent KEYCODE_WAKEUP", ADB.adbFolderPath);
                     if (wakeywakey.Output.Contains("more than one"))
                     {
                         settings.Wired = true;
@@ -932,23 +921,6 @@ namespace AndroidSideloader
             // Initialize list view
             initListView(false);
 
-            // Cleanup in background
-            _ = Task.Run(() =>
-            {
-                string[] files = Directory.GetFiles(Environment.CurrentDirectory);
-                foreach (string file in files)
-                {
-                    string fileName = Path.GetFileName(file);
-                    if (!fileName.Contains(settings.CurrentLogName) &&
-                        !fileName.Contains(settings.CurrentCrashName) &&
-                        !fileName.Contains("debuglog") &&
-                        fileName.EndsWith(".txt"))
-                    {
-                        try { System.IO.File.Delete(file); } catch { }
-                    }
-                }
-            });
-
             searchTextBox.Enabled = true;
 
             if (isOffline)
@@ -959,6 +931,23 @@ namespace AndroidSideloader
 
             changeTitlebarToDevice();
             UpdateStatusLabels();
+
+            if (UsingPublicConfig && !isOffline && MirrorGate.IsBackedOff(out _))
+            {
+                rookieStatusLabel.Text = "Public mirror paused after an error; showing the saved game list";
+            }
+
+            // If the app launched with sideloading already disabled, the startup scan
+            // above still ran CheckForDevice / listAppsBtn / UpdateQuestInfoPanel, so the
+            // panel shows a device-info snapshot (device list, battery, installed apps,
+            // storage). Now shut the ADB server down so it doesn't keep running in the
+            // background while sideloading is off (the per-second poll is already skipped
+            // in this mode). It restarts on demand once sideloading is re-enabled.
+            if (settings.NodeviceMode)
+            {
+                DeviceConnected = false;
+                _ = Task.Run(() => ADB.RunAdbCommandToString("kill-server"));
+            }
 
             // Load saved download queue and offer to resume
             LoadQueueFromSettings();
@@ -985,7 +974,7 @@ namespace AndroidSideloader
                 string titleSuffix = string.IsNullOrWhiteSpace(txt) ? "" : " | " + txt;
                 this.Invoke(() =>
                 {
-                    Text = "Rookie Sideloader " + Updater.LocalVersion + titleSuffix;
+                    Text = "Rookie Sideloader " + Updater.DisplayVersion + titleSuffix;
                     rookieStatusLabel.Text = txt;
                 });
 
@@ -998,7 +987,7 @@ namespace AndroidSideloader
                 // Reset to base title without any status message
                 this.Invoke(() =>
                 {
-                    Text = "Rookie Sideloader " + Updater.LocalVersion;
+                    Text = "Rookie Sideloader " + Updater.DisplayVersion;
                     rookieStatusLabel.Text = "";
                 });
             }
@@ -1093,7 +1082,8 @@ namespace AndroidSideloader
         {
             Devices.Clear();
             ADB.DeviceID = GetDeviceID();
-            string output = await Task.Run(() => ADB.RunAdbCommandToString("devices").Output); // Run off UI thread
+            // Off the UI thread; rides out an adb server restart so it doesn't flash "No Device Connected"
+            string output = await Task.Run(() => ADB.GetDevicesResilient().Output);
 
             string[] line = output.Split('\n');
             int i = 0;
@@ -1233,7 +1223,7 @@ namespace AndroidSideloader
                 DeviceConnected = false;
                 this.Invoke(() =>
                 {
-                    Text = "Rookie Sideloader " + Updater.LocalVersion + " | Device Not Authorized";
+                    Text = "Rookie Sideloader " + Updater.DisplayVersion + " | Device Not Authorized";
                     DialogResult dialogResult = FlexibleMessageBox.Show(Program.form, "Please check inside your headset for ADB DEBUGGING prompt/notification, check the box \"Always allow from this computer.\" and hit OK.", "Not Authorized", MessageBoxButtons.RetryCancel);
                     if (dialogResult == DialogResult.Retry)
                     {
@@ -1243,7 +1233,7 @@ namespace AndroidSideloader
             }
             else if (Devices.Count > 0 && Devices[0].Length > 1) // Check if Devices list is not empty and the first device has a valid length
             {
-                this.Invoke(() => { Text = "Rookie Sideloader " + Updater.LocalVersion + " | Device Connected: " + Devices[0].Replace("device", String.Empty).Trim(); });
+                this.Invoke(() => { Text = "Rookie Sideloader " + Updater.DisplayVersion + " | Device Connected: " + Devices[0].Replace("device", String.Empty).Trim(); });
                 DeviceConnected = true;
                 nodeviceonstart = false; // Device connected, clear the flag
             }
@@ -1269,7 +1259,7 @@ namespace AndroidSideloader
                         }
                     }
                     nodeviceonstart = true;
-                    Text = "Rookie Sideloader " + Updater.LocalVersion + " | No Device (Download-Only Mode)";
+                    Text = "Rookie Sideloader " + Updater.DisplayVersion + " | No Device (Download-Only Mode)";
                 });
             }
 
@@ -1353,6 +1343,11 @@ namespace AndroidSideloader
             Directory.CreateDirectory(CurrBackups);
 
             string packageName = Sideloader.gameNameToPackageName(selectedApp);
+            if (!ADB.CheckPackageName(packageName, "back up with adb"))
+            {
+                FlexibleMessageBox.Show(Program.form, $"{selectedApp} has an invalid package name and can't be backed up.", "Invalid package");
+                return;
+            }
             string backupFile = Path.Combine(CurrBackups, $"{packageName}.ab");
 
             FlexibleMessageBox.Show(Program.form,
@@ -1362,7 +1357,7 @@ namespace AndroidSideloader
             progressBar.IsIndeterminate = true;
 
             var output = await Task.Run(() =>
-                ADB.RunAdbCommandToString($"backup -f \"{backupFile}\" {packageName}")
+                ADB.RunAdbArgs(new[] { "backup", "-f", backupFile, packageName })
             );
 
             progressBar.IsIndeterminate = false;
@@ -1431,8 +1426,8 @@ namespace AndroidSideloader
 
                 var gameFolders = listOutput.Output
                     .Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Where(f => !string.IsNullOrWhiteSpace(f) && f.Contains("."))
                     .Select(f => f.Trim())
+                    .Where(f => SafePaths.IsValidPackageName(f))
                     .ToList();
 
                 totalGames = gameFolders.Count;
@@ -1445,7 +1440,7 @@ namespace AndroidSideloader
                     string gamePath = $"/sdcard/Android/data/{gameFolder}";
                     string backupPath = Path.Combine(CurrBackups, gameFolder);
 
-                    var pullOutput = ADB.RunAdbCommandToString($"pull \"{gamePath}\" \"{backupPath}\"", suppressLogging: true);
+                    var pullOutput = ADB.RunAdbArgs(new[] { "pull", gamePath, backupPath }, suppressLogging: true);
 
                     // Success = no errors and has content
                     bool hasContent = Directory.Exists(backupPath) && Directory.GetFileSystemEntries(backupPath).Length > 0;
@@ -1587,7 +1582,7 @@ namespace AndroidSideloader
 
                 // Determine if this is a date folder or a single game folder
                 bool isDateFolder = Regex.IsMatch(folderName, @"^\d{4}\.\d{2}\.\d{2}$");
-                bool isGameFolder = folderName.Contains(".") && !isDateFolder;
+                bool isGameFolder = SafePaths.IsValidPackageName(folderName) && !isDateFolder;
 
                 List<string> gameFoldersToRestore;
 
@@ -1603,7 +1598,7 @@ namespace AndroidSideloader
                     // Date folder or other: get all game subfolders
                     gameFoldersToRestore = Directory.GetDirectories(selectedFolder)
                         .Select(Path.GetFileName)
-                        .Where(f => !string.IsNullOrWhiteSpace(f) && f.Contains("."))
+                        .Where(f => SafePaths.IsValidPackageName(f))
                         .ToList();
                 }
 
@@ -1632,7 +1627,7 @@ namespace AndroidSideloader
                         string sourcePath = Path.Combine(selectedFolder, gameFolder);
                         string targetPath = $"/sdcard/Android/data/{gameFolder}";
 
-                        var pushOutput = ADB.RunAdbCommandToString($"push \"{sourcePath}\" \"{targetPath}\"", suppressLogging: true);
+                        var pushOutput = ADB.PushDirectory(sourcePath, targetPath, suppressLogging: true);
 
                         if (string.IsNullOrEmpty(pushOutput.Error))
                         {
@@ -1669,17 +1664,68 @@ namespace AndroidSideloader
         private string listApps()
         {
             ADB.DeviceID = GetDeviceID();
-            return ADB.RunAdbCommandToString("shell pm list packages -3").Output;
+            return ADB.RunAdbCommandToString("shell pm list packages --show-versioncode -3").Output;
+        }
+
+        // Version codes of installed third-party packages, from the last listAppsBtn() call.
+        // Null when the device's pm didn't report version codes (initListView then falls back to dumpsys).
+        private static volatile Dictionary<string, ulong> installedVersionCodes;
+
+        // Parses "package:<name> versionCode:<n>" lines (or plain "package:<name>" lines from older pm).
+        // Names that aren't valid package names are dropped. versions is null if no line carried a version code.
+        internal static string[] ParsePmPackageList(string output, out Dictionary<string, ulong> versions)
+        {
+            var packages = new List<string>();
+            var parsed = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+            bool sawVersionCode = false;
+
+            foreach (string rawLine in (output ?? "").Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string line = rawLine.Trim();
+                if (line.StartsWith("package:", StringComparison.Ordinal))
+                {
+                    line = line.Substring(8);
+                }
+
+                string name = line;
+                int vcIdx = line.IndexOf(" versionCode:", StringComparison.Ordinal);
+                if (vcIdx >= 0)
+                {
+                    sawVersionCode = true;
+                    name = line.Substring(0, vcIdx).Trim();
+                    string digits = line.Substring(vcIdx + 13).Trim();
+                    if (ulong.TryParse(digits, out ulong code) && SafePaths.IsValidPackageName(name))
+                    {
+                        parsed[name] = code;
+                    }
+                }
+
+                if (!SafePaths.IsValidPackageName(name))
+                {
+                    if (name.Length > 0)
+                    {
+                        _ = Logger.Log($"Ignoring invalid package name from pm: '{name}'", LogLevel.WARNING);
+                    }
+                    continue;
+                }
+                packages.Add(name);
+            }
+
+            versions = sawVersionCode ? parsed : null;
+            return packages.ToArray();
         }
 
         public void listAppsBtn()
         {
             m_combo.Invoke(() => { m_combo.Items.Clear(); });
 
-            string[] packages = listApps()
-                .Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries)
-                .Select(p => p.StartsWith("package:") ? p.Substring(8).Trim() : p.Trim())
-                .ToArray();
+            string[] packages = ParsePmPackageList(listApps(), out Dictionary<string, ulong> versions);
+            if (versions == null && packages.Length == 0)
+            {
+                // No device or no third-party apps: nothing to look up
+                versions = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+            }
+            installedVersionCodes = versions;
 
             // Save the full string for settings
             settings.InstalledApps = string.Join("\n", packages);
@@ -1731,6 +1777,12 @@ namespace AndroidSideloader
                 return;
             }
 
+            if (!ADB.CheckPackageName(Sideloader.gameNameToPackageName(selectedApp), "share the app"))
+            {
+                FlexibleMessageBox.Show(Program.form, $"{selectedApp} has an invalid package name and can't be shared.", "Invalid package");
+                return;
+            }
+
             DialogResult dialogResult1 = FlexibleMessageBox.Show(Program.form, $"Do you want to upload {selectedApp} now?", "Upload app?", MessageBoxButtons.YesNo);
             if (dialogResult1 == DialogResult.No)
             {
@@ -1742,7 +1794,7 @@ namespace AndroidSideloader
             bool codenameExists = false;
             try
             {
-                codenameExists = HttpClient.GetStringAsync(codeNamesLink).Result.Contains(deviceCodeName);
+                codenameExists = IsListedCodename(HttpClient.GetStringAsync(codeNamesLink).Result, deviceCodeName);
             }
             catch
             {
@@ -1763,12 +1815,13 @@ namespace AndroidSideloader
                     string HWID = SideloaderUtilities.UUID();
                     string GameName = selectedApp;
                     string packageName = Sideloader.gameNameToPackageName(GameName);
+                    string packageDir = SafePaths.CombineUnder(settings.MainDir, packageName);
                     string InstalledVersionCode = ADB.RunAdbCommandToString($"shell \"dumpsys package {packageName} | grep versionCode -F\"").Output;
                     InstalledVersionCode = Utilities.StringUtilities.RemoveEverythingBeforeFirst(InstalledVersionCode, "versionCode=");
                     InstalledVersionCode = Utilities.StringUtilities.RemoveEverythingAfterFirst(InstalledVersionCode, " ");
                     ulong VersionInt = ulong.Parse(Utilities.StringUtilities.KeepOnlyNumbers(InstalledVersionCode));
 
-                    string gameName = $"{GameName} v{VersionInt} {packageName} {HWID.Substring(0, 1)} {deviceCodeName}";
+                    string gameName = SafePaths.ToSafeName($"{GameName} v{VersionInt} {packageName} {HWID.Substring(0, 1)} {deviceCodeName}", packageName);
                     string gameZipName = $"{gameName}.zip";
 
                     // Delete both zip & txt if the files exist, most likely due to a failed upload.
@@ -1785,7 +1838,7 @@ namespace AndroidSideloader
                     ProcessOutput output = new ProcessOutput("", "");
                     changeTitle("Extracting APK....");
 
-                    _ = Directory.CreateDirectory($"{settings.MainDir}\\{packageName}");
+                    _ = Directory.CreateDirectory(packageDir);
 
                     Thread t1 = new Thread(() =>
                     {
@@ -1804,7 +1857,7 @@ namespace AndroidSideloader
                     changeTitle("Extracting OBB if it exists....");
                     Thread t2 = new Thread(() =>
                     {
-                        output += ADB.RunAdbCommandToString($"pull \"/sdcard/Android/obb/{packageName}\" \"{settings.MainDir}\\{packageName}\"");
+                        output += ADB.RunAdbCommandToString($"pull \"/sdcard/Android/obb/{packageName}\" \"{packageDir}\"");
                     })
                     {
                         IsBackground = true
@@ -1816,15 +1869,13 @@ namespace AndroidSideloader
                         await Task.Delay(100);
                     }
 
-                    File.WriteAllText($"{settings.MainDir}\\{packageName}\\HWID.txt", HWID);
-                    File.WriteAllText($"{settings.MainDir}\\{packageName}\\uploadMethod.txt", "manual");
+                    File.WriteAllText(Path.Combine(packageDir, "HWID.txt"), HWID);
+                    File.WriteAllText(Path.Combine(packageDir, "uploadMethod.txt"), "manual");
                     changeTitle("Zipping extracted application...");
-                    string cmd = $"7z a -mx1 \"{gameZipName}\" .\\{packageName}\\*";
-                    string path = $"{settings.MainDir}\\7z.exe";
                     progressBar.IsIndeterminate = false;
                     Thread t4 = new Thread(() =>
                     {
-                        _ = ADB.RunCommandToString(cmd, path);
+                        _ = Zip.CreateZip(gameZipName, $".\\{packageName}\\*", settings.MainDir);
                     })
                     {
                         IsBackground = true
@@ -1844,20 +1895,29 @@ namespace AndroidSideloader
                         string currentlyUploading = GameName;
                         changeTitle("Uploading to server, you can continue to use Rookie while it uploads.");
 
-                        // Get size of pending zip upload and write to text file
-                        long zipSize = new FileInfo($"{settings.MainDir}\\{gameZipName}").Length;
-                        File.WriteAllText($"{settings.MainDir}\\{gameName}.txt", zipSize.ToString());
-                        // Upload size file.
-                        _ = RCLONE.runRcloneCommand_UploadConfig($"copy \"{settings.MainDir}\\{gameName}.txt\" RSL-gameuploads:");
-                        // Upload zip.
-                        _ = RCLONE.runRcloneCommand_UploadConfig($"copy \"{settings.MainDir}\\{gameZipName}\" RSL-gameuploads:");
+                        try
+                        {
+                            // Get size of pending zip upload and write to text file
+                            long zipSize = new FileInfo($"{settings.MainDir}\\{gameZipName}").Length;
+                            File.WriteAllText($"{settings.MainDir}\\{gameName}.txt", zipSize.ToString());
+                            // Upload size file.
+                            _ = RCLONE.runRcloneCommand_UploadConfig($"copy \"{settings.MainDir}\\{gameName}.txt\" RSL-gameuploads:");
+                            // Upload zip.
+                            _ = RCLONE.runRcloneCommand_UploadConfig($"copy \"{settings.MainDir}\\{gameZipName}\" RSL-gameuploads:");
 
-                        // Delete files once uploaded.
-                        File.Delete($"{settings.MainDir}\\{gameName}.txt");
-                        File.Delete($"{settings.MainDir}\\{gameZipName}");
-
-                        this.Invoke(() => FlexibleMessageBox.Show(Program.form, $"Upload of {currentlyUploading} is complete! Thank you for your contribution!"));
-                        FileSystemUtilities.TryDeleteDirectory($"{settings.MainDir}\\{packageName}");
+                            this.Invoke(() => FlexibleMessageBox.Show(Program.form, $"Upload of {currentlyUploading} is complete! Thank you for your contribution!"));
+                        }
+                        catch (Exception ex)
+                        {
+                            _ = Logger.Log($"Upload of {currentlyUploading} failed: {ex.Message}", LogLevel.ERROR);
+                        }
+                        finally
+                        {
+                            // Always remove the size file, zip and extracted folder (which holds HWID.txt)
+                            try { File.Delete($"{settings.MainDir}\\{gameName}.txt"); } catch { }
+                            try { File.Delete($"{settings.MainDir}\\{gameZipName}"); } catch { }
+                            FileSystemUtilities.TryDeleteDirectory(packageDir);
+                        }
                     })
                     {
                         IsBackground = true
@@ -2070,6 +2130,9 @@ namespace AndroidSideloader
                     string extension = Path.GetExtension(data);
                     string[] files = Directory.GetFiles(data);
 
+                    // OBB folders already copied after an APK install, so the subfolder loop below skips them
+                    HashSet<string> copiedFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
                     foreach (string file2 in files)
                     {
                         if (File.Exists(file2))
@@ -2079,14 +2142,12 @@ namespace AndroidSideloader
                                 string pathname = Path.GetDirectoryName(file2);
                                 string filename = file2.Replace($"{pathname}\\", String.Empty);
 
-                                string cmd = $"\"{aaptPath}\" dump badging \"{file2}\" | findstr -i \"package: name\"";
-
-                                _ = Logger.Log($"Running adb command-{cmd}");
-                                string cmdout = ADB.RunCommandToString(cmd, file2).Output;
-                                cmdout = Utilities.StringUtilities.RemoveEverythingBeforeFirst(cmdout, "=");
-                                cmdout = Utilities.StringUtilities.RemoveEverythingAfterFirst(cmdout, " ");
-                                cmdout = cmdout.Replace("'", String.Empty);
-                                cmdout = cmdout.Replace("=", String.Empty);
+                                string cmdout = GeneralUtilities.GetApkPackageName(file2);
+                                // Used in paths and device commands below; an unusable name is treated as unknown
+                                if (!string.IsNullOrEmpty(cmdout) && !ADB.CheckPackageName(cmdout, "use the APK's package name"))
+                                {
+                                    cmdout = string.Empty;
+                                }
                                 CurrPCKG = cmdout;
                                 CurrAPK = file2;
                                 System.Windows.Forms.Timer t3 = new System.Windows.Forms.Timer
@@ -2139,7 +2200,7 @@ namespace AndroidSideloader
                                 progressBar.StatusText = "";
                                 speedLabel.Text = "";
 
-                                if (Directory.Exists($"{pathname}\\{cmdout}"))
+                                if (!string.IsNullOrEmpty(cmdout) && Directory.Exists($"{pathname}\\{cmdout}"))
                                 {
                                     _ = Logger.Log($"Copying OBB folder to device- {cmdout}");
                                     changeTitle($"Copying OBB folder to device...");
@@ -2172,6 +2233,7 @@ namespace AndroidSideloader
                                             obbStatusBase = status ?? string.Empty;
                                         }),
                                         cmdout);
+                                    _ = copiedFolders.Add(Path.GetFullPath($"{pathname}\\{cmdout}"));
 
                                     // Reset after OBB copy
                                     progressBar.StatusText = "";
@@ -2182,18 +2244,11 @@ namespace AndroidSideloader
 
                             if (file2.EndsWith(".zip") && settings.BMBFChecked)
                             {
-                                string datazip = file2;
-                                string zippath = Path.GetDirectoryName(data);
-                                datazip = datazip.Replace(zippath, "");
-                                datazip = Utilities.StringUtilities.RemoveEverythingAfterFirst(datazip, ".");
-                                datazip = datazip.Replace(".", "");
-                                string command2 = $"\"{settings.MainDir}\\7z.exe\" e \"{file2}\" -o\"{zippath}\\{datazip}\\\"";
-
+                                string songZip = file2;
                                 Thread t2 = new Thread(() =>
 
                                 {
-                                    _ = ADB.RunCommandToString(command2, file2);
-                                    output += ADB.RunAdbCommandToString($"push \"{zippath}\\{datazip}\" \"/sdcard/ModData/com.beatgames.beatsaber/Mods/SongLoader/CustomLevels/\"");
+                                    output += PushBmbfSongZip(songZip);
                                 })
                                 {
                                     IsBackground = true
@@ -2204,8 +2259,6 @@ namespace AndroidSideloader
                                 {
                                     await Task.Delay(100);
                                 }
-
-                                FileSystemUtilities.TryDeleteDirectory($"{zippath}\\{datazip}");
                             }
                         }
                     }
@@ -2213,6 +2266,11 @@ namespace AndroidSideloader
                     foreach (string folder in folders)
                     {
                         string folderName = Path.GetFileName(folder);
+                        if (copiedFolders.Contains(Path.GetFullPath(folder)))
+                        {
+                            _ = Logger.Log($"Skipping {folderName}: already copied with its APK");
+                            continue;
+                        }
                         _ = Logger.Log($"Copying {folder} to device");
                         changeTitle($"Copying {folderName} to device...");
 
@@ -2264,47 +2322,39 @@ namespace AndroidSideloader
                     string extension = Path.GetExtension(data);
                     if (extension == ".apk")
                     {
-                        if (File.Exists($"{dir}\\Install.txt"))
+                        if (File.Exists(path))
                         {
-                            DialogResult dialogResult = FlexibleMessageBox.Show(Program.form, "Special instructions have been found with this file, would you like to run them automatically?", "Special Instructions found!", MessageBoxButtons.OKCancel);
-                            if (dialogResult == DialogResult.Cancel)
+                            // RunADBCommandsFromFile lists the commands and asks before running them
+                            _ = Logger.Log($"Sideloading custom install.txt");
+                            changeTitle("Sideloading custom install.txt.");
+
+                            Thread t1 = new Thread(() =>
+
                             {
-                                return;
-                            }
-                            else
+                                output += Sideloader.RunADBCommandsFromFile(path);
+                            })
                             {
-                                _ = Logger.Log($"Sideloading custom install.txt");
-                                changeTitle("Sideloading custom install.txt automatically.");
+                                IsBackground = true
+                            };
+                            t1.Start();
 
-                                Thread t1 = new Thread(() =>
-
-                                {
-                                    output += Sideloader.RunADBCommandsFromFile(path);
-                                })
-                                {
-                                    IsBackground = true
-                                };
-                                t1.Start();
-
-                                while (t1.IsAlive)
-                                {
-                                    await Task.Delay(100);
-                                }
-
-                                changeTitle("");
+                            while (t1.IsAlive)
+                            {
+                                await Task.Delay(100);
                             }
+
+                            changeTitle("");
                         }
                         else
                         {
                             string pathname = Path.GetDirectoryName(data);
                             string dataname = data.Replace($"{pathname}\\", "");
-                            string cmd = $"\"{aaptPath}\" dump badging \"{data}\" | findstr -i \"package: name\"";
-                            _ = Logger.Log($"Running adb command-{cmd}");
-                            string cmdout = ADB.RunCommandToString(cmd, data).Output;
-                            cmdout = Utilities.StringUtilities.RemoveEverythingBeforeFirst(cmdout, "=");
-                            cmdout = Utilities.StringUtilities.RemoveEverythingAfterFirst(cmdout, " ");
-                            cmdout = cmdout.Replace("'", "");
-                            cmdout = cmdout.Replace("=", "");
+                            string cmdout = GeneralUtilities.GetApkPackageName(data);
+                            // Used in paths and device commands below; an unusable name is treated as unknown
+                            if (!string.IsNullOrEmpty(cmdout) && !ADB.CheckPackageName(cmdout, "use the APK's package name"))
+                            {
+                                cmdout = string.Empty;
+                            }
                             CurrPCKG = cmdout;
                             CurrAPK = data;
                             System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer
@@ -2357,7 +2407,7 @@ namespace AndroidSideloader
                             progressBar.StatusText = "";
                             speedLabel.Text = "";
 
-                            if (Directory.Exists($"{pathname}\\{cmdout}"))
+                            if (!string.IsNullOrEmpty(cmdout) && Directory.Exists($"{pathname}\\{cmdout}"))
                             {
                                 _ = Logger.Log($"Copying OBB folder to device- {cmdout}");
                                 changeTitle($"Copying OBB folder to device...");
@@ -2402,69 +2452,73 @@ namespace AndroidSideloader
                     else if (extension == ".obb")
                     {
                         string filename = Path.GetFileName(data);
-                        string foldername = filename.Substring(filename.IndexOf('.') + 1);
-                        foldername = foldername.Substring(foldername.IndexOf('.') + 1);
-                        foldername = foldername.Replace(".obb", "");
-                        foldername = Path.Combine(Environment.CurrentDirectory, foldername);
-                        _ = Directory.CreateDirectory(foldername);
-                        File.Copy(data, Path.Combine(foldername, filename));
-                        path = foldername;
+                        Match obbMatch = LooseObbFileName.Match(filename);
+                        string obbPackage = obbMatch.Success ? obbMatch.Groups[2].Value : null;
+                        if (!SafePaths.IsValidPackageName(obbPackage))
+                        {
+                            _ = Logger.Log($"Refused dropped OBB '{filename}': expected main|patch.<version>.<package>.obb", LogLevel.WARNING);
+                            output += new ProcessOutput("", $"{filename}: not an OBB file name Rookie understands (main.<version>.<package>.obb)\n");
+                            continue;
+                        }
 
-                        _ = Logger.Log($"Copying OBB folder to device- {path}");
-                        changeTitle($"Copying OBB folder to device ({filename})");
+                        // Stage in a fresh folder of our own, never next to (or over) existing folders
+                        string stagingRoot = Path.Combine(Environment.CurrentDirectory, "obb-staging-" + Guid.NewGuid().ToString("N"));
+                        string foldername = SafePaths.CombineUnder(stagingRoot, obbPackage);
+                        try
+                        {
+                            _ = Directory.CreateDirectory(foldername);
+                            File.Copy(data, Path.Combine(foldername, filename));
+                            path = foldername;
 
-                        progressBar.IsIndeterminate = false;
-                        progressBar.Value = 0;
-                        progressBar.OperationType = "Copying OBB";
-                        progressBar.StatusText = "Preparing...";
+                            _ = Logger.Log($"Copying OBB folder to device- {path}");
+                            changeTitle($"Copying OBB folder to device ({filename})");
 
-                        string obbStatusBase = string.Empty;
+                            progressBar.IsIndeterminate = false;
+                            progressBar.Value = 0;
+                            progressBar.OperationType = "Copying OBB";
+                            progressBar.StatusText = "Preparing...";
 
-                        output += await ADB.CopyOBBWithProgressAsync(
-                            path,
-                            (percent, eta) => this.Invoke(() =>
-                            {
-                                progressBar.Value = percent;
-                                UpdateProgressStatus("Copying OBB", percent: (int)Math.Round(percent), eta: eta);
+                            string obbStatusBase = string.Empty;
 
-                                if (!string.IsNullOrEmpty(obbStatusBase))
+                            output += await ADB.CopyOBBWithProgressAsync(
+                                path,
+                                (percent, eta) => this.Invoke(() =>
                                 {
-                                    progressBar.StatusText = $"{obbStatusBase} · {percent:0.0}%";
-                                }
-                                else
+                                    progressBar.Value = percent;
+                                    UpdateProgressStatus("Copying OBB", percent: (int)Math.Round(percent), eta: eta);
+
+                                    if (!string.IsNullOrEmpty(obbStatusBase))
+                                    {
+                                        progressBar.StatusText = $"{obbStatusBase} · {percent:0.0}%";
+                                    }
+                                    else
+                                    {
+                                        progressBar.StatusText = $"Copying · {percent:0.0}%";
+                                    }
+                                }),
+                                status => this.Invoke(() =>
                                 {
-                                    progressBar.StatusText = $"Copying · {percent:0.0}%";
-                                }
-                            }),
-                            status => this.Invoke(() =>
-                            {
-                                obbStatusBase = status ?? string.Empty;
-                            }),
-                            filename);
+                                    obbStatusBase = status ?? string.Empty;
+                                }),
+                                filename);
 
-                        // Reset after OBB copy
-                        progressBar.StatusText = "";
-                        speedLabel.Text = "";
-
-                        FileSystemUtilities.TryDeleteDirectory(foldername);
+                            // Reset after OBB copy
+                            progressBar.StatusText = "";
+                            speedLabel.Text = "";
+                        }
+                        finally
+                        {
+                            FileSystemUtilities.TryDeleteDirectory(stagingRoot);
+                        }
                         changeTitle("");
                     }
                     // BMBF Zip extraction then push to BMBF song folder on Quest.
                     else if (extension == ".zip" && settings.BMBFChecked)
                     {
-                        string datazip = data;
-                        string zippath = Path.GetDirectoryName(data);
-                        datazip = datazip.Replace(zippath, "");
-                        datazip = Utilities.StringUtilities.RemoveEverythingAfterFirst(datazip, ".");
-                        datazip = datazip.Replace(".", "");
-
-                        string command = $"\"{settings.MainDir}\\7z.exe\" e \"{data}\" -o\"{zippath}\\{datazip}\\\"";
-
                         Thread t1 = new Thread(() =>
 
                         {
-                            _ = ADB.RunCommandToString(command, data);
-                            output += ADB.RunAdbCommandToString($"push \"{zippath}\\{datazip}\" \"/sdcard/ModData/com.beatgames.beatsaber/Mods/SongLoader/CustomLevels/\"");
+                            output += PushBmbfSongZip(data);
                         })
                         {
                             IsBackground = true
@@ -2475,17 +2529,17 @@ namespace AndroidSideloader
                         {
                             await Task.Delay(100);
                         }
-
-                        FileSystemUtilities.TryDeleteDirectory($"{zippath}\\{datazip}");
                     }
                     else if (extension == ".txt")
                     {
-                        changeTitle("Sideloading custom install.txt automatically.");
+                        changeTitle("Sideloading custom install.txt.");
 
+                        // Run the file that was dropped, not a sibling Install.txt
+                        string droppedTxt = data;
                         Thread t1 = new Thread(() =>
 
                         {
-                            output += Sideloader.RunADBCommandsFromFile(path);
+                            output += Sideloader.RunADBCommandsFromFile(droppedTxt);
                         })
                         {
                             IsBackground = true
@@ -2530,6 +2584,30 @@ namespace AndroidSideloader
         private List<string> newGamesToUploadList = new List<string>();
 
         private readonly List<UpdateGameData> gamesToAskForUpdate = new List<UpdateGameData>();
+
+        internal enum InstalledRowState { None, Installed, UpdateAvailable, Ahead }
+
+        // Decides which list rows of one installed package are highlighted. Only the rows of the installed
+        // release are coloured; if that release isn't listed any more, the newest row stands in for it.
+        internal static InstalledRowState[] ClassifyInstalledRows(ulong installed, IList<ulong> rowVersions, out InstalledRowState packageState)
+        {
+            var states = new InstalledRowState[rowVersions.Count];
+            packageState = InstalledRowState.None;
+            if (states.Length == 0) return states;
+
+            ulong max = rowVersions.Max();
+            ulong target = rowVersions.Contains(installed) ? installed : max;
+            packageState = installed == max ? InstalledRowState.Installed
+                : installed < max ? InstalledRowState.UpdateAvailable
+                : InstalledRowState.Ahead;
+
+            for (int i = 0; i < states.Length; i++)
+            {
+                if (rowVersions[i] == target) states[i] = packageState;
+            }
+            return states;
+        }
+
         public static bool loaded = false;
         public static string rookienamelist;
         public static bool updates = false;
@@ -2632,12 +2710,25 @@ namespace AndroidSideloader
                 progressBar.IsIndeterminate = true;
                 progressBar.OperationType = "Loading";
 
-                // Use full dumpsys to get all version codes at once
                 Dictionary<string, ulong> installedVersions = new Dictionary<string, ulong>(packageList.Length, StringComparer.OrdinalIgnoreCase);
 
-                await Task.Run(() =>
+                // Version codes from listAppsBtn's single "pm list packages --show-versioncode -3" call
+                Dictionary<string, ulong> pmVersions = installedVersionCodes;
+                if (pmVersions != null)
                 {
-                    Logger.Log("Fetching version codes via full dumpsys...");
+                    foreach (string pkg in packageList)
+                    {
+                        if (pmVersions.TryGetValue(pkg, out ulong v))
+                        {
+                            installedVersions[pkg] = v;
+                        }
+                    }
+                    Logger.Log($"Using {installedVersions.Count} version codes from pm list packages");
+                }
+                // Older pm without --show-versioncode: fall back to parsing the full dumpsys once
+                else await Task.Run(() =>
+                {
+                    Logger.Log("pm did not report version codes; fetching them via full dumpsys...");
                     var versionSw = Stopwatch.StartNew();
 
                     try
@@ -2696,34 +2787,6 @@ namespace AndroidSideloader
                 });
 
                 Logger.Log($"Version codes collected in {sw.ElapsedMilliseconds}ms");
-                sw.Restart();
-
-                // Precompute cloud max version per package
-                var cloudMaxVersionByPackage = new Dictionary<string, ulong>(SideloaderRCLONE.games.Count, StringComparer.OrdinalIgnoreCase);
-                foreach (var release in SideloaderRCLONE.games)
-                {
-                    string pkg = release[SideloaderRCLONE.PackageNameIndex];
-                    ulong v = 0;
-                    try
-                    {
-                        v = ulong.Parse(Utilities.StringUtilities.KeepOnlyNumbers(release[SideloaderRCLONE.VersionCodeIndex]));
-                    }
-                    catch
-                    {
-                        v = 0;
-                    }
-
-                    if (cloudMaxVersionByPackage.TryGetValue(pkg, out var existing))
-                    {
-                        if (v > existing) cloudMaxVersionByPackage[pkg] = v;
-                    }
-                    else
-                    {
-                        cloudMaxVersionByPackage[pkg] = v;
-                    }
-                }
-
-                Logger.Log($"Cloud versions precomputed in {sw.ElapsedMilliseconds}ms");
                 sw.Restart();
 
                 // Calculate popularity rankings
@@ -2785,8 +2848,81 @@ namespace AndroidSideloader
                 // Process games on background thread
                 await Task.Run(() =>
                 {
-                    foreach (string[] release in SideloaderRCLONE.games)
+                    var games = SideloaderRCLONE.games;
+                    var skipRow = new bool[games.Count];
+                    var rowState = new InstalledRowState[games.Count];
+                    var installedRows = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+
+                    for (int i = 0; i < games.Count; i++)
                     {
+                        string[] release = games[i];
+                        string gameName = release[SideloaderRCLONE.GameNameIndex];
+
+                        // Skip a 0 MB entry when an MR-Fix version of the same game exists
+                        if (release.Length > 5 && StringUtilities.TryParseDouble(release[5], out double sizeInMB)
+                            && sizeInMB == 0
+                            && gameName.IndexOf(MrFixTag, StringComparison.OrdinalIgnoreCase) < 0
+                            && mrFixGames.Contains(gameName))
+                        {
+                            skipRow[i] = true;
+                            continue;
+                        }
+
+                        string packagename = release[SideloaderRCLONE.PackageNameIndex];
+                        if (!installedVersions.ContainsKey(packagename)) continue;
+
+                        if (!installedRows.TryGetValue(packagename, out var rows))
+                        {
+                            rows = new List<int>();
+                            installedRows[packagename] = rows;
+                        }
+                        rows.Add(i);
+                    }
+
+                    // Colour, count and prompt once per installed package, not once per row
+                    foreach (var entry in installedRows)
+                    {
+                        string packagename = entry.Key;
+                        ulong installedVersionInt = installedVersions[packagename];
+                        var rowVersions = entry.Value
+                            .Select(i => ulong.TryParse(StringUtilities.KeepOnlyNumbers(games[i][SideloaderRCLONE.VersionCodeIndex]), out ulong v) ? v : 0UL)
+                            .ToList();
+
+                        var states = ClassifyInstalledRows(installedVersionInt, rowVersions, out var packageState);
+                        for (int r = 0; r < states.Length; r++)
+                        {
+                            rowState[entry.Value[r]] = states[r];
+                        }
+
+                        if (packageState == InstalledRowState.Installed)
+                        {
+                            upToDateCount++;
+                        }
+                        else if (packageState == InstalledRowState.UpdateAvailable)
+                        {
+                            updateAvailableCount++;
+                        }
+                        else if (packageState == InstalledRowState.Ahead)
+                        {
+                            newerThanListCount++;
+
+                            // Only prompt for upload if not blacklisted
+                            if (!blacklistSet.Contains(packagename) && !updatesNotified && !isworking && updint < 6 && !settings.SubmittedUpdates.Contains(packagename))
+                            {
+                                either = true;
+                                updates = true;
+                                updint++;
+
+                                string RlsName = Sideloader.PackageNametoGameName(packagename);
+                                string GameName = Sideloader.gameNameToSimpleName(RlsName);
+                                gamesToAskForUpdate.Add(new UpdateGameData(GameName, packagename, installedVersionInt));
+                            }
+                        }
+                    }
+
+                    for (int i = 0; i < games.Count; i++)
+                    {
+                        string[] release = games[i];
                         string packagename = release[SideloaderRCLONE.PackageNameIndex];
                         rookieList.Add(packagename);
 
@@ -2796,77 +2932,22 @@ namespace AndroidSideloader
                             rookienameListBuilder.Append(gameName).Append('\n');
                         }
 
-                        var item = new ListViewItem(release);
-
-                        // Check if this is a 0 MB entry that should be excluded
-                        bool shouldSkip = false;
-                        if (release.Length > 5 && StringUtilities.TryParseDouble(release[5], out double sizeInMB))
-                        {
-                            // If size is 0 MB and this is not already an MR-Fix version
-                            if (sizeInMB == 0 && gameName.IndexOf("(MR-Fix)", StringComparison.OrdinalIgnoreCase) < 0)
-                            {
-                                // Check if there's an MR-Fix version of this game
-                                if (mrFixGames.Contains(gameName))
-                                {
-                                    shouldSkip = true;
-                                }
-                            }
-                        }
-
-                        if (shouldSkip)
+                        if (skipRow[i])
                         {
                             continue; // Skip this entry
                         }
 
-                        // Show the installed version
-                        ulong installedVersion = 0;
+                        var item = new ListViewItem(release);
 
-                        if (installedVersions.TryGetValue(packagename, out ulong installedVersionInt))
+                        switch (rowState[i])
                         {
-                            item.ForeColor = ColorInstalled;
-                            installedVersion = installedVersionInt;
-
-                            try
-                            {
-                                cloudMaxVersionByPackage.TryGetValue(packagename, out ulong cloudVersionInt);
-
-                                if (installedVersionInt == cloudVersionInt)
-                                {
-                                    upToDateCount++;
-                                }
-                                else if (installedVersionInt < cloudVersionInt)
-                                {
-                                    item.ForeColor = ColorUpdateAvailable;
-                                    updateAvailableCount++;
-                                }
-                                else if (installedVersionInt > cloudVersionInt)
-                                {
-                                    bool dontget = blacklistSet.Contains(packagename);
-
-                                    newerThanListCount++;
-                                    item.ForeColor = ColorDonateGame;
-
-                                    // Only prompt for upload if not blacklisted
-                                    if (!dontget && !updatesNotified && !isworking && updint < 6 && !settings.SubmittedUpdates.Contains(packagename))
-                                    {
-                                        either = true;
-                                        updates = true;
-                                        updint++;
-
-                                        string RlsName = Sideloader.PackageNametoGameName(packagename);
-                                        string GameName = Sideloader.gameNameToSimpleName(RlsName);
-                                        var gameData = new UpdateGameData(GameName, packagename, installedVersionInt);
-                                        gamesToAskForUpdate.Add(gameData);
-                                    }
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                item.ForeColor = ColorError;
-                                Logger.Log($"An error occurred while rendering game {release[SideloaderRCLONE.GameNameIndex]} in ListView", LogLevel.ERROR);
-                                Logger.Log($"ExMsg: {ex.Message}", LogLevel.ERROR);
-                            }
+                            case InstalledRowState.Installed: item.ForeColor = ColorInstalled; break;
+                            case InstalledRowState.UpdateAvailable: item.ForeColor = ColorUpdateAvailable; break;
+                            case InstalledRowState.Ahead: item.ForeColor = ColorDonateGame; break;
                         }
+
+                        // Show the installed version on every row of an installed package
+                        installedVersions.TryGetValue(packagename, out ulong installedVersion);
 
                         if (installedVersion != 0)
                         {
@@ -3193,6 +3274,11 @@ namespace AndroidSideloader
                 {
                     foreach (string newGamesToUpload in newGamesList)
                     {
+                        if (!ADB.CheckPackageName(newGamesToUpload, "check new app"))
+                        {
+                            continue;
+                        }
+
                         try
                         {
                             bool onapplist = false;
@@ -3208,55 +3294,66 @@ namespace AndroidSideloader
 
                             if (!updatesNotified && !onapplist && newint < 6 && hasUploadConfig)
                             {
-                                changeTitle("Unrecognized App found. Downloading APK to take a closer look. (This may take a minute)");
+                                changeTitle($"Checking unrecognized app {newGamesToUpload}...");
 
                                 either = true;
                                 newapps = true;
-                                Logger.Log($"New app detected: {newGamesToUpload}, starting APK extraction and AAPT process.", LogLevel.INFO);
+                                Logger.Log($"New app detected: {newGamesToUpload}, reading its label.", LogLevel.INFO);
 
-                                string apppath = ADB.RunAdbCommandToString($"shell pm path {newGamesToUpload}").Output;
-                                Logger.Log($"ADB command 'pm path' executed. Path: {apppath}", LogLevel.INFO);
-                                apppath = Utilities.StringUtilities.RemoveEverythingBeforeFirst(apppath, "/");
-                                apppath = Utilities.StringUtilities.RemoveEverythingAfterFirst(apppath, "\r\n");
-
-                                if (File.Exists(baseApkPath))
+                                var labelSw = Stopwatch.StartNew();
+                                string apkLabel = ADB.GetInstalledApkLabel(newGamesToUpload);
+                                if (apkLabel != null)
                                 {
+                                    Logger.Log($"Read label on the device in {labelSw.ElapsedMilliseconds}ms: {apkLabel}", LogLevel.INFO);
+                                }
+                                else
+                                {
+                                    Logger.Log("Could not read the label on the device; pulling the APK instead.", LogLevel.INFO);
+
+                                    string apppath = ADB.RunAdbCommandToString($"shell pm path {newGamesToUpload}").Output;
+                                    Logger.Log($"ADB command 'pm path' executed. Path: {apppath}", LogLevel.INFO);
+                                    apppath = Utilities.StringUtilities.RemoveEverythingBeforeFirst(apppath, "/");
+                                    apppath = Utilities.StringUtilities.RemoveEverythingAfterFirst(apppath, "\r\n");
+
+                                    if (File.Exists(baseApkPath))
+                                    {
+                                        File.Delete(baseApkPath);
+                                        Logger.Log("Old base.apk file deleted.", LogLevel.INFO);
+                                    }
+
+                                    Logger.Log($"Pulling APK from path: {apppath}", LogLevel.INFO);
+                                    _ = ADB.RunAdbArgs(new[] { "pull", apppath });
+
+                                    apkLabel = GeneralUtilities.GetApkLabel(baseApkPath);
+                                    Logger.Log($"AAPT application label (pulled APK, {labelSw.ElapsedMilliseconds}ms): {apkLabel}", LogLevel.INFO);
                                     File.Delete(baseApkPath);
-                                    Logger.Log("Old base.apk file deleted.", LogLevel.INFO);
+                                    Logger.Log("Base.apk deleted after extracting release name.", LogLevel.INFO);
                                 }
 
-                                Logger.Log($"Pulling APK from path: {apppath}", LogLevel.INFO);
-                                _ = ADB.RunAdbCommandToString($"pull \"{apppath}\"");
-
-                                string cmd = $"\"{aaptPath}\" dump badging \"{baseApkPath}\" | findstr -i \"application-label\"";
-                                Logger.Log($"Running AAPT command: {cmd}", LogLevel.INFO);
-                                string ReleaseName = ADB.RunCommandToString(cmd, aaptPath).Output;
-                                Logger.Log($"AAPT command output: {ReleaseName}", LogLevel.INFO);
-
-                                ReleaseName = Utilities.StringUtilities.RemoveEverythingBeforeFirst(ReleaseName, "'");
-                                ReleaseName = Utilities.StringUtilities.RemoveEverythingAfterFirst(ReleaseName, "\r\n");
-                                ReleaseName = ReleaseName.Replace("'", "");
-                                File.Delete(baseApkPath);
-                                Logger.Log("Base.apk deleted after extracting release name.", LogLevel.INFO);
-
-                                if (ReleaseName.Contains("Microsoft Windows"))
+                                // The label comes from the APK: keep it usable as a file name and out of the ';'-separated donor list
+                                string ReleaseName = string.IsNullOrEmpty(apkLabel)
+                                    ? RlsName
+                                    : SafePaths.ToSafeName(apkLabel.Replace(';', '_'), RlsName);
+                                if (string.IsNullOrEmpty(apkLabel))
                                 {
-                                    ReleaseName = RlsName;
-                                    Logger.Log("Release name fallback to RlsName due to Microsoft Windows detection.", LogLevel.INFO);
+                                    Logger.Log("No application label found, falling back to RlsName.", LogLevel.INFO);
                                 }
 
                                 Logger.Log($"Final Release Name: {ReleaseName}", LogLevel.INFO);
 
                                 string GameName = Sideloader.gameNameToSimpleName(RlsName);
-                                Logger.Log($"Fetching version code for app: {newGamesToUpload}", LogLevel.INFO);
-
-                                string InstalledVersionCode;
-                                InstalledVersionCode = ADB.RunAdbCommandToString($"shell \"dumpsys package {newGamesToUpload} | grep versionCode -F\"").Output;
-                                Logger.Log($"Version code command output: {InstalledVersionCode}", LogLevel.INFO);
-                                InstalledVersionCode = Utilities.StringUtilities.RemoveEverythingBeforeFirst(InstalledVersionCode, "versionCode=");
-                                InstalledVersionCode = Utilities.StringUtilities.RemoveEverythingAfterFirst(InstalledVersionCode, " ");
-                                ulong installedVersionInt = ulong.Parse(Utilities.StringUtilities.KeepOnlyNumbers(InstalledVersionCode));
-                                Logger.Log($"Parsed installed version code: {installedVersionInt}", LogLevel.INFO);
+                                // Version from the list load's pm call; the old per-app dumpsys only if it's missing there
+                                Dictionary<string, ulong> pmVersions = installedVersionCodes;
+                                if (pmVersions == null || !pmVersions.TryGetValue(newGamesToUpload, out ulong installedVersionInt))
+                                {
+                                    Logger.Log($"Fetching version code for app: {newGamesToUpload}", LogLevel.INFO);
+                                    string InstalledVersionCode = ADB.RunAdbCommandToString($"shell \"dumpsys package {newGamesToUpload} | grep versionCode -F\"").Output;
+                                    Logger.Log($"Version code command output: {InstalledVersionCode}", LogLevel.INFO);
+                                    InstalledVersionCode = Utilities.StringUtilities.RemoveEverythingBeforeFirst(InstalledVersionCode, "versionCode=");
+                                    InstalledVersionCode = Utilities.StringUtilities.RemoveEverythingAfterFirst(InstalledVersionCode, " ");
+                                    installedVersionInt = ulong.Parse(Utilities.StringUtilities.KeepOnlyNumbers(InstalledVersionCode));
+                                }
+                                Logger.Log($"Installed version code: {installedVersionInt}", LogLevel.INFO);
 
                                 donorApps += ReleaseName + ";" + newGamesToUpload + ";" + installedVersionInt + ";" + "New App" + "\n";
                                 Logger.Log($"Donor app info updated: {ReleaseName}; {newGamesToUpload}; {installedVersionInt}", LogLevel.INFO);
@@ -3265,7 +3362,7 @@ namespace AndroidSideloader
                         }
                         catch (Exception ex)
                         {
-                            Logger.Log($"Exception occured in ProcessNewApps: {ex.Message}", LogLevel.ERROR);
+                            Logger.Log($"Exception occurred in ProcessNewApps: {ex.Message}", LogLevel.ERROR);
                         }
                     }
                 }
@@ -3283,7 +3380,7 @@ namespace AndroidSideloader
             bool codenameExists = false;
             try
             {
-                codenameExists = HttpClient.GetStringAsync(codeNamesLink).Result.Contains(deviceCodeName);
+                codenameExists = IsListedCodename(HttpClient.GetStringAsync(codeNamesLink).Result, deviceCodeName);
             }
             catch
             {
@@ -3299,7 +3396,7 @@ namespace AndroidSideloader
                     Thread t3 = new Thread(() =>
                     {
                         string packagename = game.Pckgcommand;
-                        string gameName = $"{game.Uploadgamename} v{game.Uploadversion} {game.Pckgcommand} {SideloaderUtilities.UUID().Substring(0, 1)} {deviceCodeName}";
+                        string gameName = SafePaths.ToSafeName($"{game.Uploadgamename} v{game.Uploadversion} {game.Pckgcommand} {SideloaderUtilities.UUID().Substring(0, 1)} {deviceCodeName}", game.Pckgcommand);
                         string gameZipName = $"{gameName}.zip";
 
                         // Delete both zip & txt if the files exist, most likely due to a failed upload.
@@ -3313,40 +3410,44 @@ namespace AndroidSideloader
                             File.Delete($"{settings.MainDir}\\{gameName}.txt");
                         }
 
-                        string path = $"{settings.MainDir}\\7z.exe";
-                        string cmd = $"7z a -mx1 \"{settings.MainDir}\\{gameZipName}\" .\\{game.Pckgcommand}\\*";
-                        Program.form.changeTitle("Zipping extracted application...");
-                        _ = ADB.RunCommandToString(cmd, path);
-                        if (Directory.Exists($"{settings.MainDir}\\{game.Pckgcommand}"))
+                        try
                         {
-                            FileSystemUtilities.TryDeleteDirectory($"{settings.MainDir}\\{game.Pckgcommand}");
+                            Program.form.changeTitle("Zipping extracted application...");
+                            _ = Zip.CreateZip($"{settings.MainDir}\\{gameZipName}", $".\\{game.Pckgcommand}\\*", settings.MainDir);
+                            if (Directory.Exists($"{settings.MainDir}\\{game.Pckgcommand}"))
+                            {
+                                FileSystemUtilities.TryDeleteDirectory($"{settings.MainDir}\\{game.Pckgcommand}");
+                            }
+                            Program.form.changeTitle("Uploading to server, you can continue to use Rookie while it uploads.");
+
+                            // Get size of pending zip upload and write to text file
+                            long zipSize = new FileInfo($"{settings.MainDir}\\{gameZipName}").Length;
+                            File.WriteAllText($"{settings.MainDir}\\{gameName}.txt", zipSize.ToString());
+                            // Upload size file.
+                            _ = RCLONE.runRcloneCommand_UploadConfig($"copy \"{settings.MainDir}\\{gameName}.txt\" RSL-gameuploads:");
+                            // Upload zip.
+                            _ = RCLONE.runRcloneCommand_UploadConfig($"copy \"{settings.MainDir}\\{gameZipName}\" RSL-gameuploads:");
+
+                            if (game.isUpdate)
+                            {
+                                settings.SubmittedUpdates += game.Pckgcommand + "\n";
+                                settings.Save();
+                            }
                         }
-                        Program.form.changeTitle("Uploading to server, you can continue to use Rookie while it uploads.");
-
-                        // Get size of pending zip upload and write to text file
-                        long zipSize = new FileInfo($"{settings.MainDir}\\{gameZipName}").Length;
-                        File.WriteAllText($"{settings.MainDir}\\{gameName}.txt", zipSize.ToString());
-                        // Upload size file.
-                        _ = RCLONE.runRcloneCommand_UploadConfig($"copy \"{settings.MainDir}\\{gameName}.txt\" RSL-gameuploads:");
-                        // Upload zip.
-                        _ = RCLONE.runRcloneCommand_UploadConfig($"copy \"{settings.MainDir}\\{gameZipName}\" RSL-gameuploads:");
-
-                        if (game.isUpdate)
+                        catch (Exception ex)
                         {
-                            settings.SubmittedUpdates += game.Pckgcommand + "\n";
-                            settings.Save();
+                            _ = Logger.Log($"Upload of {game.Uploadgamename} failed: {ex.Message}", LogLevel.ERROR);
                         }
-
-                        // Delete files once uploaded.
-                        if (File.Exists($"{settings.MainDir}\\{gameName}.txt"))
+                        finally
                         {
-                            File.Delete($"{settings.MainDir}\\{gameName}.txt");
+                            // Always remove the size file, zip and extracted folder (which holds HWID.txt)
+                            try { File.Delete($"{settings.MainDir}\\{gameName}.txt"); } catch { }
+                            try { File.Delete($"{settings.MainDir}\\{gameZipName}"); } catch { }
+                            if (Directory.Exists($"{settings.MainDir}\\{game.Pckgcommand}"))
+                            {
+                                FileSystemUtilities.TryDeleteDirectory($"{settings.MainDir}\\{game.Pckgcommand}");
+                            }
                         }
-                        if (File.Exists($"{settings.MainDir}\\{gameZipName}"))
-                        {
-                            File.Delete($"{settings.MainDir}\\{gameZipName}");
-                        }
-
                     })
                     {
                         IsBackground = true
@@ -3371,40 +3472,14 @@ namespace AndroidSideloader
             }
         }
 
-        public static async void newPackageUpload()
-        {
-            if (!string.IsNullOrEmpty(settings.NonAppPackages) && !settings.ListUpped)
-            {
-                Random r = new Random();
-                int x = r.Next(9999);
-                int y = x;
-                File.WriteAllText($"{settings.MainDir}\\FreeOrNonVR{y}.txt", settings.NonAppPackages);
-                string path = $"{settings.MainDir}\\rclone\\rclone.exe";
-
-                Thread t1 = new Thread(() =>
-                {
-                    _ = ADB.RunCommandToString($"\"{settings.MainDir}\\rclone\\rclone.exe\" copy \"{settings.MainDir}\\FreeOrNonVR{y}.txt\" debuglogs:InstalledGamesList", path);
-                    File.Delete($"{settings.MainDir}\\FreeOrNonVR{y}.txt");
-                })
-                {
-                    IsBackground = true
-                };
-                t1.Start();
-
-                while (t1.IsAlive)
-                {
-                    await Task.Delay(100);
-                }
-
-                settings.ListUpped = true;
-                settings.Save();
-
-            }
-        }
-
 
         public async Task extractAndPrepareGameToUploadAsync(string GameName, string packagename, ulong installedVersionInt, bool isupdate)
         {
+            if (!ADB.CheckPackageName(packagename, "prepare upload"))
+            {
+                return;
+            }
+
             progressBar.IsIndeterminate = true;
             progressBar.OperationType = "";
 
@@ -3822,7 +3897,7 @@ namespace AndroidSideloader
         private void aboutBtn_Click(object sender, EventArgs e)
         {
             string about = $@"
-    VERSION {Updater.LocalVersion}
+    VERSION {Updater.DisplayVersion}
 
     THIS SOFTWARE IS FREE
     HTTPS://GITHUB.COM/{repo.ToUpper()}
@@ -3924,10 +3999,33 @@ namespace AndroidSideloader
             {
                 quotaTries++;
 
-                // If we've tried all remotes, show quota exceeded error
-                if (quotaTries > remotesList.Items.Count)
+                // While the public mirror is backed off after an error, don't switch back to it.
+                bool publicPaused = MirrorGate.IsBackedOff(out TimeSpan pausedFor);
+                int switchable = 0;
+                remotesList.Invoke((MethodInvoker)delegate
                 {
-                    ShowError_QuotaExceeded();
+                    foreach (object item in remotesList.Items)
+                    {
+                        if (!(publicPaused && item?.ToString() == "Public"))
+                            switchable++;
+                    }
+                });
+
+                // Only the paused public mirror is left, but the game list is loaded: stop and say why,
+                // instead of asking for another config or going offline.
+                if (switchable == 0 && SideloaderRCLONE.games.Count > 0)
+                {
+                    quotaTries--; // no mirror was tried
+                    _ = Logger.Log("Public mirror is backed off and there is no other mirror to switch to.", LogLevel.WARNING);
+                    this.Invoke(() => FlexibleMessageBox.Show(Program.form, MirrorGate.PausedMessage(pausedFor),
+                        "Public mirror paused", MessageBoxButtons.OK, MessageBoxIcon.Warning));
+                    return false;
+                }
+
+                // If we've tried all remotes, show quota exceeded error
+                if (quotaTries > remotesList.Items.Count || switchable == 0)
+                {
+                    ShowError_QuotaExceeded(switchable == 0 ? MirrorGate.PausedMessage(pausedFor) : null);
 
                     // If the user provided a new config, quotaTries was reset to 0 — let the caller retry
                     if (quotaTries == 0)
@@ -3946,8 +4044,14 @@ namespace AndroidSideloader
                         int count = remotesList.Items.Count;
                         if (count == 0) return;
 
-                        // Simple round-robin: move to next mirror
-                        int nextIndex = (remotesList.SelectedIndex + 1) % count;
+                        // Simple round-robin: move to the next mirror, skipping Public while it's backed off
+                        int nextIndex = remotesList.SelectedIndex;
+                        for (int step = 0; step < count; step++)
+                        {
+                            nextIndex = (nextIndex + 1) % count;
+                            if (!(publicPaused && remotesList.Items[nextIndex]?.ToString() == "Public"))
+                                break;
+                        }
                         remotesList.SelectedIndex = nextIndex;
 
                         string selected = remotesList.SelectedItem?.ToString();
@@ -3976,18 +4080,18 @@ namespace AndroidSideloader
             return success;
         }
 
-        private void ShowError_QuotaExceeded()
+        private void ShowError_QuotaExceeded(string message = null)
         {
             // Show the startup dialog so the user can reconfigure or go offline.
             // Use Invoke to ensure we're on the UI thread (SwitchMirrors may be
             // called from a background thread).
             if (this.InvokeRequired)
             {
-                this.Invoke(new Action(ShowError_QuotaExceeded));
+                this.Invoke(new Action(() => ShowError_QuotaExceeded(message)));
                 return;
             }
 
-            using (var startupDialog = new StartupDialog("Config server is not reachable — check URL and your connection"))
+            using (var startupDialog = new StartupDialog(message ?? "Config server is not reachable — check URL and your connection"))
             {
                 var dialogResult = startupDialog.ShowDialog(this);
 
@@ -4268,8 +4372,8 @@ namespace AndroidSideloader
                 // Also account for updates replacing existing installs
                 double effectiveRequiredMB = gameSizeMB;
 
-                if (!settings.NodeviceMode && DeviceConnected && !string.IsNullOrEmpty(packagename) &&
-                    settings.InstalledApps.Contains(packagename))
+                if (!settings.NodeviceMode && DeviceConnected && SafePaths.IsValidPackageName(packagename) &&
+                    ADB.IsPackageInstalled(packagename))
                 {
                     try
                     {
@@ -4284,7 +4388,7 @@ namespace AndroidSideloader
                                 string apkPath = line.Substring(8).Trim();
                                 if (!string.IsNullOrEmpty(apkPath))
                                 {
-                                    string statOutput = ADB.RunAdbCommandToString($"shell stat -c %s \"{apkPath}\"", suppressLogging: true).Output.Trim();
+                                    string statOutput = ADB.RunAdbArgs(new[] { "shell", "stat -c %s " + ADB.ShellQuote(apkPath) }, suppressLogging: true).Output.Trim();
                                     if (long.TryParse(statOutput, out long apkBytes))
                                         installedSizeKB += apkBytes / 1024;
                                 }
@@ -4408,12 +4512,32 @@ namespace AndroidSideloader
             while (gamesQueueList.Count > 0)
             {
                 gameName = gamesQueueList.ToArray()[0];
+
+                // The queue is restored from settings, so it can hold names the game list filter never saw
+                string gameDirectory;
+                try
+                {
+                    if (!SafePaths.IsSafeName(gameName))
+                        throw new UnsafePathException($"Unsafe release name '{gameName}'.");
+                    gameDirectory = SafePaths.CombineUnder(settings.DownloadDir, gameName);
+                }
+                catch (UnsafePathException ex)
+                {
+                    _ = Logger.Log($"Skipping queued game: {ex.Message}", LogLevel.WARNING);
+                    if (_queueEffectiveSizes.TryGetValue(gameName, out double skippedSize))
+                    {
+                        _effectiveQueueSizeMB -= skippedSize;
+                        _queueEffectiveSizes.Remove(gameName);
+                    }
+                    gamesQueueList.RemoveAt(0);
+                    SaveQueueToSettings();
+                    continue;
+                }
+
                 string packagename = Sideloader.gameNameToPackageName(gameName);
                 string gameDisplayName = Sideloader.gameNameToSimpleName(gameName);
                 string versioncode = Sideloader.gameNameToVersionCode(gameName);
-                string dir = Path.GetDirectoryName(gameName);
-                string gameDirectory = Path.Combine(settings.DownloadDir, gameName);
-                string downloadDirectory = Path.Combine(settings.DownloadDir, gameName);
+                string downloadDirectory = gameDirectory;
                 string path = gameDirectory;
 
                 // Check disk space before starting this download
@@ -4489,7 +4613,7 @@ namespace AndroidSideloader
                         double effectiveRequiredMB = currentGameSizeMB;
 
                         // Check if this is an update
-                        if (!string.IsNullOrEmpty(packagename) && settings.InstalledApps.Contains(packagename))
+                        if (ADB.IsPackageInstalled(packagename))
                         {
                             if (_queueEffectiveSizes.TryGetValue(gameName, out double cached))
                             {
@@ -4541,8 +4665,7 @@ namespace AndroidSideloader
                 // Download/Offline Filter View: verify downloaded files exist before proceeding
                 if (downloadedFilter_Clicked || isOffline)
                 {
-                    string localGameDir = Path.Combine(settings.DownloadDir, gameName);
-                    if (!Directory.Exists(localGameDir) || Directory.GetFiles(localGameDir, "*.apk").Length == 0)
+                    if (!Directory.Exists(gameDirectory) || Directory.GetFiles(gameDirectory, "*.apk").Length == 0)
                     {
                         changeTitle($"No downloaded files found for {gameDisplayName}");
                         cleanupActiveDownloadStatus();
@@ -4563,6 +4686,7 @@ namespace AndroidSideloader
 
                     gameNameHash = sb.ToString();
                 }
+                string hashDirectory = SafePaths.CombineUnder(settings.DownloadDir, gameNameHash);
 
                 ProcessOutput gameDownloadOutput = new ProcessOutput("", "");
 
@@ -4587,7 +4711,7 @@ namespace AndroidSideloader
                     {
                         if (skipRedownload == true)
                         {
-                            if (Directory.Exists($"{settings.DownloadDir}\\{gameName}"))
+                            if (Directory.Exists(gameDirectory))
                             {
                                 doDownload = false;
                             }
@@ -4606,16 +4730,16 @@ namespace AndroidSideloader
                         if (doDownload)
                         {
                             // only delete after extraction; allows for resume if the fetch fails midway.
-                            if (Directory.Exists($"{settings.DownloadDir}\\{gameName}"))
+                            if (Directory.Exists(gameDirectory))
                             {
-                                FileSystemUtilities.TryDeleteDirectory($"{settings.DownloadDir}\\{gameName}");
+                                FileSystemUtilities.TryDeleteDirectory(gameDirectory);
                             }
                         }
                     }
 
                     if (doDownload)
                     {
-                        downloadDirectory = $"{settings.DownloadDir}\\{gameNameHash}";
+                        downloadDirectory = hashDirectory;
                     }
                     else
                     {
@@ -4625,7 +4749,7 @@ namespace AndroidSideloader
                 else
                 {
                     _ = Directory.CreateDirectory(gameDirectory);
-                    downloadDirectory = $"{settings.DownloadDir}\\{gameName}";
+                    downloadDirectory = gameDirectory;
                 }
 
                 if (Directory.Exists(downloadDirectory))
@@ -4656,47 +4780,118 @@ namespace AndroidSideloader
                     _downloadCts = new CancellationTokenSource();
                     var cts = _downloadCts;
 
-                    ChunkedDownloader downloader;
-                    if (UsingPublicConfig)
+                    // Public mirror: if the mirror rejects the API key (403), get a new key and retry once.
+                    // Already-downloaded bytes are kept, so the retry resumes where it stopped.
+                    for (int keyAttempt = 0; ; keyAttempt++)
                     {
-                        string chunkedUrl = PublicConfigFile.BaseUri.TrimEnd('/') + "/" + gameNameHash;
-                        downloader = new ChunkedDownloader(chunkedUrl, downloadDirectory);
-                    }
-                    else
-                    {
-                        string remotePath = $"{currentRemote}:{SideloaderRCLONE.RcloneGamesFolder}/{gameName}";
-                        string configPath = Path.Combine(Environment.CurrentDirectory, "rclone", RCLONE.downloadConfigPath);
-                        string password = !string.IsNullOrEmpty(RCLONE.rclonepw) ? RCLONE.rclonepw : null;
-                        downloader = new ChunkedDownloader(remotePath, downloadDirectory, configPath, password);
-                    }
-
-                    using (downloader)
-                    {
-                        gameDownloadOutput = await Task.Run(() => downloader.DownloadAllAsync(
-                            progress =>
+                        ChunkedDownloader downloader;
+                        if (UsingPublicConfig)
+                        {
+                            // The retry with a new key (keyAttempt 1) is the one request allowed after a 403.
+                            if (keyAttempt == 0 && MirrorGate.IsBackedOff(out TimeSpan pausedFor))
                             {
-                                this.Invoke(() =>
+                                _ = Logger.Log($"Public mirror is backed off for {pausedFor.TotalSeconds:0} s more; not downloading {gameName}", LogLevel.WARNING);
+                                gameDownloadOutput = new ProcessOutput("", MirrorGate.PausedMessage(pausedFor));
+                                break;
+                            }
+
+                            string hashForUrl = gameNameHash;
+                            string destinationDir = downloadDirectory;
+                            string refusal = null;
+                            // Off the UI thread: fetching the API key may hit the network.
+                            downloader = await Task.Run(() =>
+                            {
+                                MirrorKeyProvider.GetApiKey();
+                                string chunkedUrl = MirrorKeyProvider.GetBaseUri(PublicConfigFile.BaseUri).TrimEnd('/') + "/" + hashForUrl;
+                                // Never send the key (or the request) over anything but https.
+                                if (!MirrorKeyProvider.IsValidMirrorUri(chunkedUrl, out _))
                                 {
-                                    progressBar.IsIndeterminate = false;
-                                    float percent = Math.Max(0, Math.Min(99, progress.OverallPercent));
-                                    progressBar.Value = percent;
+                                    _ = Logger.Log($"Refusing public mirror download: the mirror URL must be an https:// URL ({chunkedUrl})", LogLevel.ERROR);
+                                    refusal = "the public mirror URL in public.json must start with https://";
+                                    return null;
+                                }
+                                try
+                                {
+                                    return new ChunkedDownloader(chunkedUrl, destinationDir);
+                                }
+                                catch (InvalidOperationException ex)
+                                {
+                                    refusal = ex.Message;
+                                    return null;
+                                }
+                            }).ConfigureAwait(true);
+                            if (downloader == null)
+                            {
+                                gameDownloadOutput = new ProcessOutput("", "Download error: " + refusal);
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            string remotePath = $"{currentRemote}:{SideloaderRCLONE.RcloneGamesFolder}/{gameName}";
+                            string configPath = Path.Combine(Environment.CurrentDirectory, "rclone", RCLONE.downloadConfigPath);
+                            string password = !string.IsNullOrEmpty(RCLONE.rclonepw) ? RCLONE.rclonepw : null;
+                            downloader = new ChunkedDownloader(remotePath, downloadDirectory, configPath, password);
+                        }
 
-                                    double speedMBps = progress.SpeedBytesPerSecond / (1024.0 * 1024.0);
+                        bool mirrorRejectedKey;
+                        bool mirrorThrottled;
+                        string rejectedKey;
+                        using (downloader)
+                        {
+                            gameDownloadOutput = await Task.Run(() => downloader.DownloadAllAsync(
+                                progress =>
+                                {
+                                    this.Invoke(() =>
+                                    {
+                                        progressBar.IsIndeterminate = false;
+                                        float percent = Math.Max(0, Math.Min(99, progress.OverallPercent));
+                                        progressBar.Value = percent;
 
-                                    UpdateProgressStatus(
-                                        "Downloading",
-                                        progress.CurrentFileIndex,
-                                        progress.TotalFiles,
-                                        (int)Math.Round(percent),
-                                        progress.Eta,
-                                        speedMBps);
+                                        double speedMBps = progress.SpeedBytesPerSecond / (1024.0 * 1024.0);
 
-                                    _pausedProgressPercent = percent;
-                                    _pausedTransfersComplete = progress.CurrentFileIndex;
-                                    _pausedFileCount = progress.TotalFiles;
-                                });
-                            },
-                            cts.Token)).ConfigureAwait(true);
+                                        UpdateProgressStatus(
+                                            "Downloading",
+                                            progress.CurrentFileIndex,
+                                            progress.TotalFiles,
+                                            (int)Math.Round(percent),
+                                            progress.Eta,
+                                            speedMBps);
+
+                                        _pausedProgressPercent = percent;
+                                        _pausedTransfersComplete = progress.CurrentFileIndex;
+                                        _pausedFileCount = progress.TotalFiles;
+                                    });
+                                },
+                                cts.Token)).ConfigureAwait(true);
+
+                            mirrorRejectedKey = UsingPublicConfig && downloader.UpstreamAuthFailed;
+                            mirrorThrottled = UsingPublicConfig && downloader.UpstreamThrottled;
+                            rejectedKey = downloader.ApiKey;
+                        }
+
+                        if (keyAttempt == 0 && mirrorRejectedKey && !cts.IsCancellationRequested &&
+                            await Task.Run(() => MirrorKeyProvider.RefreshAfter403(rejectedKey)).ConfigureAwait(true))
+                        {
+                            _ = Logger.Log($"Public mirror rejected the API key; retrying {gameName} with a new key");
+                            continue;
+                        }
+
+                        if (mirrorRejectedKey)
+                        {
+                            // Off the UI thread: the provider lock may be held by a key request.
+                            await Task.Run(() => MirrorKeyProvider.MarkRejected(rejectedKey)).ConfigureAwait(true);
+                            MirrorGate.ReportFailure("returned 403");
+                        }
+                        else if (mirrorThrottled)
+                        {
+                            MirrorGate.ReportFailure("returned 429 or a server error");
+                        }
+                        else if (UsingPublicConfig && string.IsNullOrEmpty(gameDownloadOutput.Error))
+                        {
+                            MirrorGate.ReportSuccess();
+                        }
+                        break;
                     }
 
                     _downloadCts = null;
@@ -4739,7 +4934,8 @@ namespace AndroidSideloader
 
                     // Store game info before removing from queue
                     string cancelledGame = gameName;
-                    string cancelledHash = gameNameHash;
+                    string cancelledGameDir = gameDirectory;
+                    string cancelledHashDir = hashDirectory;
 
                     // Remove the cancelled item from queue
                     if (gamesQueueList.Count > 0)
@@ -4755,25 +4951,18 @@ namespace AndroidSideloader
                     changeTitle("Keep game files?");
                     try
                     {
-                        DialogResult res = FlexibleMessageBox.Show(
-                            $"{cancelledGame} download was cancelled. Do you want to delete the partial files?\n\nClick NO to keep the files if you wish to resume your download later.",
-                            "Delete Temporary Files?", MessageBoxButtons.YesNo);
+                        DialogResult res = FlexibleMessageBox.Show(Program.form,
+                            $"{cancelledGame} download was cancelled.\n\nKeep the downloaded files to resume later, or delete them?",
+                            "Download cancelled", "&Delete", "&Keep", MessageBoxDefaultButton.Button2);
 
+                        // Yes = "Delete" (first button); "Keep" is the default.
                         if (res == DialogResult.Yes)
                         {
                             changeTitle("Deleting game files...");
-                            if (UsingPublicConfig)
-                            {
-                                if (Directory.Exists($"{settings.DownloadDir}\\{cancelledHash}"))
-                                    FileSystemUtilities.TryDeleteDirectory($"{settings.DownloadDir}\\{cancelledHash}");
-                                if (Directory.Exists($"{settings.DownloadDir}\\{cancelledGame}"))
-                                    FileSystemUtilities.TryDeleteDirectory($"{settings.DownloadDir}\\{cancelledGame}");
-                            }
-                            else
-                            {
-                                if (Directory.Exists($"{settings.DownloadDir}\\{cancelledGame}"))
-                                    FileSystemUtilities.TryDeleteDirectory($"{settings.DownloadDir}\\{cancelledGame}");
-                            }
+                            if (UsingPublicConfig && Directory.Exists(cancelledHashDir))
+                                FileSystemUtilities.TryDeleteDirectory(cancelledHashDir);
+                            if (Directory.Exists(cancelledGameDir))
+                                FileSystemUtilities.TryDeleteDirectory(cancelledGameDir);
                         }
                     }
                     catch (Exception ex)
@@ -4859,7 +5048,13 @@ namespace AndroidSideloader
                             try
                             {
                                 changeTitle("Extracting " + gameName);
-                                Zip.ExtractFile($"{settings.DownloadDir}\\{gameNameHash}\\{gameNameHash}.7z.001", $"{settings.DownloadDir}", PublicConfigFile.Password);
+                                string hashDir = Path.Combine(settings.DownloadDir, gameNameHash);
+                                Zip.ExtractGameArchive(
+                                    Path.Combine(hashDir, gameNameHash + ".7z.001"),
+                                    Path.Combine(hashDir, "_x"),
+                                    settings.DownloadDir,
+                                    gameName,
+                                    PublicConfigFile.Password);
                                 changeTitle("");
                             }
                             catch (ExtractionException ex)
@@ -4892,9 +5087,9 @@ namespace AndroidSideloader
                         progressBar.StatusText = ""; // Clear status after extraction
                         speedLabel.Text = "";
 
-                        if (Directory.Exists($"{settings.DownloadDir}\\{gameNameHash}"))
+                        if (Directory.Exists(hashDirectory))
                         {
-                            FileSystemUtilities.TryDeleteDirectory($"{settings.DownloadDir}\\{gameNameHash}");
+                            FileSystemUtilities.TryDeleteDirectory(hashDirectory);
                         }
                     }
 
@@ -4905,20 +5100,20 @@ namespace AndroidSideloader
                         progressBar.Value = 0;
                         progressBar.IsIndeterminate = false;
                         changeTitle("Installing game APK " + gameName);
-                        if (File.Exists(Path.Combine(settings.DownloadDir, gameName, "install.txt")))
+                        if (File.Exists(Path.Combine(gameDirectory, "install.txt")))
                         {
                             isinstalltxt = true;
-                            installTxtPath = Path.Combine(settings.DownloadDir, gameName, "install.txt");
+                            installTxtPath = Path.Combine(gameDirectory, "install.txt");
                         }
-                        else if (File.Exists(Path.Combine(settings.DownloadDir, gameName, "Install.txt")))
+                        else if (File.Exists(Path.Combine(gameDirectory, "Install.txt")))
                         {
                             isinstalltxt = true;
-                            installTxtPath = Path.Combine(settings.DownloadDir, gameName, "Install.txt");
+                            installTxtPath = Path.Combine(gameDirectory, "Install.txt");
                         }
 
-                        string[] files = Directory.GetFiles(settings.DownloadDir + "\\" + gameName);
+                        string[] files = Directory.GetFiles(gameDirectory);
 
-                        Debug.WriteLine("Game Folder is: " + settings.DownloadDir + "\\" + gameName);
+                        Debug.WriteLine("Game Folder is: " + gameDirectory);
                         Debug.WriteLine("FILES IN GAME FOLDER: ");
 
                         if (isinstalltxt)
@@ -5004,7 +5199,10 @@ namespace AndroidSideloader
                                     progressBar.StatusText = ""; // Clear status after APK install
 
                                     Debug.WriteLine(wrDelimiter);
-                                    if (Directory.Exists($"{settings.DownloadDir}\\{gameName}\\{packagename}"))
+                                    string gameObbDir = SafePaths.IsValidPackageName(packagename)
+                                        ? Path.Combine(gameDirectory, packagename)
+                                        : null;
+                                    if (gameObbDir != null && Directory.Exists(gameObbDir))
                                     {
                                         deleteOBB(packagename);
 
@@ -5016,7 +5214,7 @@ namespace AndroidSideloader
                                         string currentObbStatusBase = string.Empty; // phase or filename
 
                                         output += await ADB.CopyOBBWithProgressAsync(
-                                            $"{settings.DownloadDir}\\{gameName}\\{packagename}",
+                                            gameObbDir,
                                             (progress, eta) => this.Invoke(() =>
                                             {
                                                 progressBar.Value = progress;
@@ -5065,7 +5263,7 @@ namespace AndroidSideloader
                         if (settings.DeleteAllAfterInstall && !nodeviceonstart && DeviceConnected && !downloadedFilter_Clicked && !isOffline)
                         {
                             changeTitle("Deleting game files");
-                            try { FileSystemUtilities.TryDeleteDirectory(settings.DownloadDir + "\\" + gameName); } catch (Exception ex) { _ = FlexibleMessageBox.Show(Program.form, $"Error deleting game files: {ex.Message}"); }
+                            try { FileSystemUtilities.TryDeleteDirectory(gameDirectory); } catch (Exception ex) { _ = FlexibleMessageBox.Show(Program.form, $"Error deleting game files: {ex.Message}"); }
                         }
 
                         // Update device space after successful installation
@@ -5107,16 +5305,55 @@ namespace AndroidSideloader
 
         private void deleteOBB(string packagename)
         {
+            if (!ADB.CheckPackageName(packagename, "delete OBB folder"))
+            {
+                return;
+            }
+
             changeTitle("Deleting old OBB Folder...");
             Logger.Log("Attempting to delete old OBB Folder");
-            ADB.RunAdbCommandToString($"shell rm -rf \"/sdcard/Android/obb/{packagename}\"");
+            ADB.RunAdbCommandToString($"shell rm -rf \"/sdcard/Android/obb/{packagename}\"", timeoutMs: ADB.NoTimeout);
         }
 
         private const string OBBFolderPath = "/sdcard/Android/obb/";
+        private const string BmbfSongFolder = "/sdcard/ModData/com.beatgames.beatsaber/Mods/SongLoader/CustomLevels/";
+
+        // A lone OBB file: main|patch.<version code>.<package>.obb
+        private static readonly Regex LooseObbFileName = new Regex(@"^(main|patch)\.\d+\.([A-Za-z0-9_.]+)\.obb$");
+
+        // Extracts a BMBF song zip into a temporary folder and pushes it to the song folder,
+        // named after the zip (everything before its first dot).
+        private static ProcessOutput PushBmbfSongZip(string zipFile)
+        {
+            string zipName = Path.GetFileName(zipFile);
+            string songName = zipName.Split('.')[0];
+            if (!SafePaths.IsSafeName(songName))
+            {
+                _ = Logger.Log($"Refused song zip '{zipName}': unusable song name", LogLevel.WARNING);
+                return new ProcessOutput("", $"{zipName}: unusable song name\n");
+            }
+
+            string stagingRoot = Path.Combine(Path.GetTempPath(), "rookie-bmbf-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string songDir = SafePaths.CombineUnder(stagingRoot, songName);
+                _ = Zip.ExtractFlat(zipFile, songDir);
+                return ADB.PushDirectory(songDir, BmbfSongFolder + songName);
+            }
+            finally
+            {
+                FileSystemUtilities.TryDeleteDirectory(stagingRoot);
+            }
+        }
 
         // Logic to compare OBB folders.
         private async Task<bool> compareOBBSizes(string packageName, string gameName, ProcessOutput output)
         {
+            if (!ADB.CheckPackageName(packageName, "compare OBB sizes"))
+            {
+                return false;
+            }
+
             string localFolderPath = Path.Combine(settings.DownloadDir, gameName, packageName);
 
             if (!Directory.Exists(localFolderPath))
@@ -5188,12 +5425,9 @@ namespace AndroidSideloader
                 return false;
             }
 
-            await Task.Run(() =>
-            {
-                changeTitle($"Copying {packageName} OBB to device...");
-                output += ADB.RunAdbCommandToString($"push \"{obbFolderPath}\" \"{OBBFolderPath}\"");
-                changeTitle("");
-            });
+            changeTitle($"Copying {packageName} OBB to device...");
+            output += await Task.Run(() => ADB.CopyOBBWithProgressAsync(obbFolderPath, gameName: packageName));
+            changeTitle("");
 
             return await compareOBBSizes(packageName, gameName, output);
         }
@@ -5256,7 +5490,7 @@ namespace AndroidSideloader
             {
                 timerticked = true;
                 bool isinstalled = false;
-                if (settings.InstalledApps.Contains(CurrPCKG))
+                if (ADB.CheckPackageName(CurrPCKG, "reinstall") && ADB.IsPackageInstalled(CurrPCKG))
                 {
                     isinstalled = true;
                 }
@@ -5277,14 +5511,17 @@ namespace AndroidSideloader
                     changeTitle("Performing reinstall, please wait...");
                     _ = ADB.RunAdbCommandToString("kill-server");
                     _ = ADB.RunAdbCommandToString("devices");
-                    _ = ADB.RunAdbCommandToString($"pull /sdcard/Android/data/{CurrPCKG} \"{Environment.CurrentDirectory}\"");
+                    _ = ADB.RunAdbArgs(new[] { "pull", $"/sdcard/Android/data/{CurrPCKG}", Environment.CurrentDirectory });
                     _ = Sideloader.UninstallGame(CurrPCKG);
                     changeTitle("Reinstalling game");
-                    _ = ADB.RunAdbCommandToString($"install -g \"{CurrAPK}\"");
-                    _ = ADB.RunAdbCommandToString($"push \"{Environment.CurrentDirectory}\\{CurrPCKG}\" /sdcard/Android/data/");
+                    _ = ADB.RunAdbArgs(new[] { "install", "-g", CurrAPK });
+                    if (!string.IsNullOrEmpty(CurrPCKG) && Directory.Exists(Path.Combine(Environment.CurrentDirectory, CurrPCKG)))
+                    {
+                        _ = ADB.PushDirectory(Path.Combine(Environment.CurrentDirectory, CurrPCKG), $"/sdcard/Android/data/{CurrPCKG}");
+                    }
 
                     timerticked = false;
-                    if (Directory.Exists(Path.Combine(Environment.CurrentDirectory, CurrPCKG)))
+                    if (!string.IsNullOrEmpty(CurrPCKG) && Directory.Exists(Path.Combine(Environment.CurrentDirectory, CurrPCKG)))
                     {
                         FileSystemUtilities.TryDeleteDirectory(Path.Combine(Environment.CurrentDirectory, CurrPCKG));
                     }
@@ -6355,6 +6592,21 @@ CTRL + F4  - Instantly relaunch Rookie Sideloader");
                 var s = webView21.CoreWebView2.Settings;
                 s.IsScriptEnabled = true;       // allow IFrame API
                 s.IsWebMessageEnabled = true;   // allow PostWebMessageAsString from host
+#if !DEBUG
+                s.AreDevToolsEnabled = false;
+                webView21.AllowExternalDrop = false;
+#endif
+
+                // The player page may only navigate to itself or YouTube; popups never open
+                webView21.CoreWebView2.NavigationStarting += (sender, e) =>
+                {
+                    if (!IsAllowedTrailerUri(e.Uri))
+                    {
+                        Logger.Log($"Blocked trailer navigation to {e.Uri}", LogLevel.WARNING);
+                        e.Cancel = true;
+                    }
+                };
+                webView21.CoreWebView2.NewWindowRequested += (sender, e) => e.Handled = true;
 
                 ApplyWebViewRoundedCorners();
             }
@@ -6363,6 +6615,20 @@ CTRL + F4  - Instantly relaunch Rookie Sideloader");
                 enviromentCreated = true;
                 webView21.Hide();
             }
+        }
+
+        private static bool IsAllowedTrailerUri(string uriString)
+        {
+            if (string.Equals(uriString, "about:blank", StringComparison.OrdinalIgnoreCase)) return true;
+            if (!Uri.TryCreate(uriString, UriKind.Absolute, out Uri uri) || uri.Scheme != Uri.UriSchemeHttps) return false;
+
+            string host = uri.Host.ToLowerInvariant();
+            if (host == "app.local") return true;
+            foreach (string domain in new[] { "youtube.com", "youtube-nocookie.com", "ytimg.com" })
+            {
+                if (host == domain || host.EndsWith("." + domain, StringComparison.Ordinal)) return true;
+            }
+            return false;
         }
 
         private void InitializeTrailerPlayer()
@@ -6702,7 +6968,7 @@ function onYouTubeIframeAPIReady() {
             string[] imageExtensions = { ".jpg", ".png" };
             string ImagePath = String.Empty;
 
-            foreach (string extension in imageExtensions)
+            foreach (string extension in SafePaths.IsValidPackageName(CurrentPackageName) ? imageExtensions : new string[0])
             {
                 string path = Path.Combine(SideloaderRCLONE.ThumbnailsFolder, $"{CurrentPackageName}{extension}");
                 if (File.Exists(path))
@@ -6760,7 +7026,7 @@ function onYouTubeIframeAPIReady() {
                 ShowVideoPlaceholder();
             }
 
-            string NotePath = $"{SideloaderRCLONE.NotesFolder}\\{CurrentReleaseName}.txt";
+            string NotePath = ReleaseNotesPath(CurrentReleaseName);
 
             if (!isGalleryView)
             {
@@ -6908,6 +7174,12 @@ function onYouTubeIframeAPIReady() {
                 return;
             }
 
+            if (!ADB.CheckPackageName(Sideloader.gameNameToPackageName(selectedApp), "pull the app"))
+            {
+                FlexibleMessageBox.Show(Program.form, $"{selectedApp} has an invalid package name and can't be pulled.", "Invalid package");
+                return;
+            }
+
             DialogResult dialogResult1 = FlexibleMessageBox.Show(Program.form, $"Do you want to extract {selectedApp}'s APK and OBB to a folder on your desktop now?", "Extract app?", MessageBoxButtons.YesNo);
             if (dialogResult1 == DialogResult.No)
             {
@@ -6922,19 +7194,20 @@ function onYouTubeIframeAPIReady() {
                 string HWID = SideloaderUtilities.UUID();
                 string GameName = selectedApp;
                 string packageName = Sideloader.gameNameToPackageName(GameName);
+                string packageDir = SafePaths.CombineUnder(settings.MainDir, packageName);
                 string InstalledVersionCode = ADB.RunAdbCommandToString($"shell \"dumpsys package {packageName} | grep versionCode -F\"").Output;
                 InstalledVersionCode = Utilities.StringUtilities.RemoveEverythingBeforeFirst(InstalledVersionCode, "versionCode=");
                 InstalledVersionCode = Utilities.StringUtilities.RemoveEverythingAfterFirst(InstalledVersionCode, " ");
                 ulong VersionInt = ulong.Parse(Utilities.StringUtilities.KeepOnlyNumbers(InstalledVersionCode));
-                if (Directory.Exists($"{settings.MainDir}\\{packageName}"))
+                if (Directory.Exists(packageDir))
                 {
-                    FileSystemUtilities.TryDeleteDirectory($"{settings.MainDir}\\{packageName}");
+                    FileSystemUtilities.TryDeleteDirectory(packageDir);
                 }
 
                 ProcessOutput output = new ProcessOutput("", "");
                 changeTitle("Extracting APK....");
 
-                _ = Directory.CreateDirectory($"{settings.MainDir}\\{packageName}");
+                _ = Directory.CreateDirectory(packageDir);
 
                 Thread t1 = new Thread(() =>
                 {
@@ -6953,7 +7226,7 @@ function onYouTubeIframeAPIReady() {
                 changeTitle("Extracting OBB if it exists....");
                 Thread t2 = new Thread(() =>
                 {
-                    output += ADB.RunAdbCommandToString($"pull \"/sdcard/Android/obb/{packageName}\" \"{settings.MainDir}\\{packageName}\"");
+                    output += ADB.RunAdbCommandToString($"pull \"/sdcard/Android/obb/{packageName}\" \"{packageDir}\"");
                 })
                 {
                     IsBackground = true
@@ -6965,17 +7238,19 @@ function onYouTubeIframeAPIReady() {
                     await Task.Delay(100);
                 }
 
-                if (File.Exists($"{settings.MainDir}\\{GameName} v{VersionInt} {packageName}.zip"))
+                string zipName = SafePaths.ToSafeName($"{GameName} v{VersionInt} {packageName}", packageName) + ".zip";
+                string zipPath = $"{settings.MainDir}\\{zipName}";
+                string desktopZipPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), zipName);
+
+                if (File.Exists(zipPath))
                 {
-                    File.Delete($"{settings.MainDir}\\{GameName} v{VersionInt} {packageName}.zip");
+                    File.Delete(zipPath);
                 }
 
-                string path = $"{settings.MainDir}\\7z.exe";
-                string cmd = $"7z a -mx1 \"{settings.MainDir}\\{GameName} v{VersionInt} {packageName}.zip\" .\\{packageName}\\*";
                 changeTitle("Zipping extracted application...");
                 Thread t3 = new Thread(() =>
                 {
-                    _ = ADB.RunCommandToString(cmd, path);
+                    _ = Zip.CreateZip(zipPath, $".\\{packageName}\\*", settings.MainDir);
                 })
                 {
                     IsBackground = true
@@ -6987,18 +7262,18 @@ function onYouTubeIframeAPIReady() {
                     await Task.Delay(100);
                 }
 
-                if (File.Exists($"{Environment.GetFolderPath(Environment.SpecialFolder.Desktop)}\\{GameName} v{VersionInt} {packageName}.zip"))
+                if (File.Exists(desktopZipPath))
                 {
-                    File.Delete($"{Environment.GetFolderPath(Environment.SpecialFolder.Desktop)}\\{GameName} v{VersionInt} {packageName}.zip");
+                    File.Delete(desktopZipPath);
                 }
 
-                File.Copy($"{settings.MainDir}\\{GameName} v{VersionInt} {packageName}.zip", $"{Environment.GetFolderPath(Environment.SpecialFolder.Desktop)}\\{GameName} v{VersionInt} {packageName}.zip");
-                File.Delete($"{settings.MainDir}\\{GameName} v{VersionInt} {packageName}.zip");
-                FileSystemUtilities.TryDeleteDirectory($"{settings.MainDir}\\{packageName}");
+                File.Copy(zipPath, desktopZipPath);
+                File.Delete(zipPath);
+                FileSystemUtilities.TryDeleteDirectory(packageDir);
                 isworking = false;
                 changeTitle("");
                 progressBar.IsIndeterminate = false;
-                _ = FlexibleMessageBox.Show(Program.form, $"{GameName} pulled to:\n\n{GameName} v{VersionInt} {packageName}.zip\n\nOn your desktop!");
+                _ = FlexibleMessageBox.Show(Program.form, $"{GameName} pulled to:\n\n{zipName}\n\nOn your desktop!");
             }
         }
 
@@ -7382,33 +7657,10 @@ function onYouTubeIframeAPIReady() {
 
         private void btnRunAdbCmd_Click(object sender, EventArgs e)
         {
+            // The window runs its commands itself and shows their output in its terminal
             using (var adbForm = new AdbCommandForm())
             {
-                if (adbForm.ShowDialog(this) == DialogResult.OK)
-                {
-                    string command = adbForm.Command;
-                    if (!string.IsNullOrWhiteSpace(command))
-                    {
-                        string sentCommand = command.Replace("adb", "").Trim();
-                        changeTitle($"Running ADB command: ADB {sentCommand}");
-                        string output = ADB.RunAdbCommandToString(command).Output;
-
-                        if (adbForm.ToggleUpdatesClicked)
-                        {
-                            bool isNowDisabled = output.Contains("disabled") || command.Contains("disable");
-                            string status = isNowDisabled ? "disabled" : "enabled";
-                            _ = JR.Utils.GUI.Forms.FlexibleMessageBox.Show(this,
-                                $"OS Updates have been {status}.\n\nOutput:\n{output}");
-                        }
-                        else
-                        {
-                            _ = JR.Utils.GUI.Forms.FlexibleMessageBox.Show(this,
-                                $"Ran ADB command: ADB {sentCommand}\r\nOutput:\r\n{output}");
-                        }
-
-                        changeTitle("");
-                    }
-                }
+                _ = adbForm.ShowDialog(this);
             }
         }
 
@@ -7418,7 +7670,7 @@ function onYouTubeIframeAPIReady() {
             OpenDirectory(pathToOpen);
         }
 
-        private void btnNoDevice_Click(object sender, EventArgs e)
+        private async void btnNoDevice_Click(object sender, EventArgs e)
         {
             bool currentStatus = settings.NodeviceMode || false;
 
@@ -7442,10 +7694,62 @@ function onYouTubeIframeAPIReady() {
                 settings.NodeviceMode = true;
                 settings.DeleteAllAfterInstall = false;
                 btnNoDevice.Text = "ENABLE SIDELOADING";
+
+                // Sideloading is now off. Before we stop ADB, grab one last device-info
+                // snapshot (device list, battery, installed apps, storage) so the user
+                // can still see what's on the headset while in this mode, then shut the
+                // ADB server down so it stops running in the background (the device-check
+                // poll is also skipped while in this mode). It restarts on demand the
+                // next time a command runs after sideloading is re-enabled.
+                await SnapshotDeviceInfoThenStopAdb();
+
                 UpdateStatusLabels();
             }
 
             settings.Save();
+        }
+
+        /// <summary>
+        /// Pulls a fresh device-info snapshot (device list + battery, installed apps,
+        /// model/firmware/storage) so it stays visible on the panel even while
+        /// sideloading is disabled, then shuts the ADB server down so nothing keeps
+        /// running in the background. Called when the user turns sideloading off at
+        /// runtime; startup performs the equivalent snapshot as part of its device
+        /// scan before killing the server.
+        /// </summary>
+        private async Task SnapshotDeviceInfoThenStopAdb()
+        {
+            try
+            {
+                // Optimistically treat the device as connected so CheckForDevice and
+                // UpdateQuestInfoPanel actually query it for the snapshot even though
+                // sideloading may already be flagged off.
+                DeviceConnected = true;
+
+                // Device list + battery, and (via CheckForDevice) the quest info panel
+                // (model / firmware / storage).
+                _ = await CheckForDevice();
+
+                bool hasDevice = Devices.Count > 0 && Devices[0].Length > 1 && !Devices.Contains("unauthorized");
+                if (hasDevice)
+                {
+                    // Installed-apps list.
+                    await Task.Run(() => listAppsBtn());
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Failed to snapshot device info before stopping ADB: {ex.Message}", LogLevel.ERROR);
+            }
+            finally
+            {
+                // The snapshot is captured and the info panel keeps showing it. Now stop
+                // the ADB server so it isn't left running in the background while
+                // sideloading is disabled. It restarts on demand once sideloading is
+                // re-enabled and the poll resumes.
+                DeviceConnected = false;
+                await Task.Run(() => ADB.RunAdbCommandToString("kill-server"));
+            }
         }
 
         private async void btnLocalLibrary_Click(object sender, EventArgs e)
@@ -7836,7 +8140,43 @@ function onYouTubeIframeAPIReady() {
             UpdateFilterButtonStates();
         }
 
+        private int _questInfoBusy;
+        private int _questInfoPending;
+
+        // Coalesces overlapping refreshes: a call made while one is running asks for one
+        // more pass instead of starting a second refresh alongside it.
         public async void UpdateQuestInfoPanel()
+        {
+            Interlocked.Exchange(ref _questInfoPending, 1);
+            if (Interlocked.CompareExchange(ref _questInfoBusy, 1, 0) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                while (Interlocked.Exchange(ref _questInfoPending, 0) == 1)
+                {
+                    await RefreshQuestInfoPanelAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Unable to update quest info panel: {ex.Message}", LogLevel.ERROR);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _questInfoBusy, 0);
+            }
+
+            // A request that arrived after the loop's last check would otherwise be lost
+            if (Volatile.Read(ref _questInfoPending) == 1)
+            {
+                UpdateQuestInfoPanel();
+            }
+        }
+
+        private async Task RefreshQuestInfoPanelAsync()
         {
             // Check if device is actually connected by checking Devices list
             bool hasDevice = Devices != null && Devices.Count > 0 && !Devices.Contains("unauthorized");
@@ -7848,8 +8188,17 @@ function onYouTubeIframeAPIReady() {
                 {
                     ADB.DeviceID = GetDeviceID();
 
+                    // These adb calls can block for seconds while the adb server restarts,
+                    // so run them off the UI thread
+                    var info = await Task.Run(() => new
+                    {
+                        Model = ADB.RunAdbCommandToString("shell getprop ro.product.model").Output.Trim(),
+                        Firmware = ADB.RunAdbCommandToString("shell getprop ro.build.branch").Output.Trim(),
+                        Storage = ADB.RunAdbCommandToString("shell df /data").Output
+                    });
+
                     // Get device model
-                    string deviceModel = ADB.RunAdbCommandToString("shell getprop ro.product.model").Output.Trim();
+                    string deviceModel = info.Model;
                     if (string.IsNullOrEmpty(deviceModel))
                     {
                         deviceModel = "No Device Found";
@@ -7857,7 +8206,7 @@ function onYouTubeIframeAPIReady() {
                         bShowStatus = false;
                     }
 
-                    string firmware = ADB.RunAdbCommandToString("shell getprop ro.build.branch").Output.Trim(); // releases-oculus-14.0-v78
+                    string firmware = info.Firmware; // releases-oculus-14.0-v78
                     if (string.IsNullOrEmpty(firmware))
                     {
                         firmware = string.Empty;
@@ -7869,7 +8218,7 @@ function onYouTubeIframeAPIReady() {
                     }
 
                     // Get storage info
-                    string storageOutput = ADB.RunAdbCommandToString("shell df /data").Output;
+                    string storageOutput = info.Storage;
                     string[] lines = storageOutput.Split('\n');
 
                     long totalSpace = 0;
@@ -8316,7 +8665,7 @@ function onYouTubeIframeAPIReady() {
         {
             if (string.IsNullOrEmpty(releaseName)) return;
 
-            string notePath = Path.Combine(SideloaderRCLONE.NotesFolder, $"{releaseName}.txt");
+            string notePath = ReleaseNotesPath(releaseName);
             UpdateReleaseNotes(notePath);
         }
 
@@ -8370,9 +8719,26 @@ function onYouTubeIframeAPIReady() {
             }
 
             // Load release notes
-            string notePath = Path.Combine(SideloaderRCLONE.NotesFolder, $"{releaseName}.txt");
+            string notePath = ReleaseNotesPath(releaseName);
             UpdateReleaseNotes(notePath);
             UpdateNotesScrollBar();
+        }
+
+        // Notes file for a release, or null if the release name can't be used as a file name
+        private static string ReleaseNotesPath(string releaseName)
+        {
+            if (string.IsNullOrEmpty(releaseName) || !SafePaths.IsSafeName(releaseName + ".txt"))
+            {
+                return null;
+            }
+            try
+            {
+                return SafePaths.CombineUnder(SideloaderRCLONE.NotesFolder, releaseName + ".txt");
+            }
+            catch (UnsafePathException)
+            {
+                return null;
+            }
         }
 
         private void UpdateReleaseNotes(string notes)
@@ -9844,11 +10210,24 @@ function onYouTubeIframeAPIReady() {
             _queuePanel.Invalidate();
         }
 
+        // The device counts as a Meta headset only if its codename is a whole line of the codenames file.
+        // An empty codename (no device, or getprop failed) never matches.
+        private static bool IsListedCodename(string codenamesFile, string deviceCodeName)
+        {
+            if (string.IsNullOrWhiteSpace(deviceCodeName) || string.IsNullOrEmpty(codenamesFile))
+            {
+                return false;
+            }
+
+            return codenamesFile.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                .Any(line => string.Equals(line.Trim(), deviceCodeName, StringComparison.OrdinalIgnoreCase));
+        }
+
         private void notesRichTextBox_LinkClicked(object sender, LinkClickedEventArgs e)
         {
             try
             {
-                Process.Start(e.LinkText);
+                GeneralUtilities.OpenWebLink(e.LinkText);
             }
             catch (Exception ex)
             {
@@ -10208,13 +10587,18 @@ function onYouTubeIframeAPIReady() {
         }
         private async void timer_DeviceCheck(object sender, EventArgs e)
         {
+            // Skip the background "adb devices" poll entirely when the user has turned off
+            // sideloading. In that mode we deliberately don't touch ADB, so we avoid the
+            // per-second adb spawns that spike CPU on low-end machines.
+            if (settings.NodeviceMode) return;
+
             // Skip if a device is connected, we're in the middle of loading or other operations
             if (DeviceConnected || isLoading || isinstalling || isuploading) return;
 
             // Run a quick device check in background
             try
             {
-                string output = await Task.Run(() => ADB.RunAdbCommandToString("devices", suppressLogging: true).Output);
+                string output = await Task.Run(() => ADB.GetDevicesResilient(suppressLogging: true).Output);
 
                 string[] lines = output.Split('\n');
                 bool hasDeviceNow = false;
@@ -10267,7 +10651,7 @@ function onYouTubeIframeAPIReady() {
             // Active Mirror
             string mirrorName = "None";
             if (UsingPublicConfig)
-                mirrorName = "Public";
+                mirrorName = MirrorGate.IsBackedOff(out _) ? "Public (paused)" : "Public";
             else if (remotesList.SelectedItem != null)
                 mirrorName = remotesList.SelectedItem.ToString();
             activeMirrorLabel.Text = $"Mirror: {mirrorName}";

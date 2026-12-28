@@ -28,7 +28,11 @@ Grab the latest release from the [Releases](https://github.com/nerdunit/androids
 
 ## Important Notes
 
-> **Antivirus False Positives** — Some antivirus software may flag Rookie due to its use of ADB, archive extraction, and runtime downloads. Both the Sideloader and the Sideloader Launcher are fully open source — you can inspect and build the code yourself.
+> **Antivirus False Positives** — Some antivirus engines flag Rookie because it drives ADB, extracts archives, and downloads dependencies at runtime, and because release binaries are not code-signed. Both the Sideloader and the Sideloader Launcher are fully open source — you can inspect and build the code yourself.
+
+> **Rookie never changes your antivirus configuration.** If you decide to exclude it from scanning, that is a manual, informed choice you make yourself. The project does not ship, download, or run a helper that edits Windows Defender settings, and adding such an exclusion is never required to build from source.
+
+> **Deterministic builds** — Release builds are compiled with `<Deterministic>true</Deterministic>`, so the PE header timestamp is derived from the content hash instead of the build date and will look like it is in the future. That is expected, not evidence of tampering. Compare the SHA-256 of a download against the release notes instead.
 
 > **Folder Placement** — Rookie must be extracted to an unprotected folder on your drive. We recommend `C:\RSL\Rookie`. **Do not** use protected or cloud-synced paths such as `C:\Users\Desktop`, `C:\Program Files`, OneDrive, or Google Drive. Rookie manages its own working directory and may clean up files within it — do not place it in a folder that contains other important files.
 
@@ -44,20 +48,6 @@ This project is built with C# / WinForms targeting **.NET Framework 4.8**.
 
 4. Build the solution (`Ctrl + Shift + B`).
 5. Run the application.
-
-### Building with the API key (public mirror support)
-
-Building directly from Visual Studio works for general development, but the public mirror feature requires an API key that must be embedded at compile time. Without it the app builds and runs normally — the mirror just won't be available.
-
-To produce a build with the key embedded, use `build.cmd` instead:
-
-1. Create a `.env` file in the project root:
-   ```
-   API_KEY=your-key-here
-   ```
-2. Run `build.cmd` (optionally pass `debug` as the first argument for a Debug build).
-
-The script writes the key into `Properties\ApiKey.cs` before building, then scrubs it back to the empty placeholder immediately after — so the key is never left on disk or committed to source control.
 
 ## Contributing
 

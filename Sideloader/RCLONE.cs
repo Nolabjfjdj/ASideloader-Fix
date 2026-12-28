@@ -69,6 +69,7 @@ namespace AndroidSideloader
 
         public static void ProcessMetadataFromPublic()
         {
+            string metaRootToClean = null;
             try
             {
                 var sw = Stopwatch.StartNew();
@@ -101,6 +102,7 @@ namespace AndroidSideloader
                 }
 
                 _ = Logger.Log($"Extracting Metadata");
+                metaRootToClean = metaRoot;
                 Zip.ExtractFile(metaArchive, metaRoot, MainForm.PublicConfigFile.Password);
                 Logger.Log($"Extraction completed in {sw.ElapsedMilliseconds}ms");
                 sw.Restart();
@@ -126,8 +128,15 @@ namespace AndroidSideloader
                 string uploadConfigDest = Path.Combine(currentDir, "rclone", "upload.config");
                 if (File.Exists(uploadConfigSource))
                 {
-                    Directory.CreateDirectory(Path.GetDirectoryName(uploadConfigDest));
-                    File.Copy(uploadConfigSource, uploadConfigDest, true);
+                    if (IsSafeUploadConfig(uploadConfigSource, out string unsafeReason))
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(uploadConfigDest));
+                        File.Copy(uploadConfigSource, uploadConfigDest, true);
+                    }
+                    else
+                    {
+                        _ = Logger.Log($"Not installing upload.config from meta.7z: {unsafeReason}", LogLevel.WARNING);
+                    }
                 }
 
                 Logger.Log($"Directory moves in {sw.ElapsedMilliseconds}ms");
@@ -149,7 +158,7 @@ namespace AndroidSideloader
                             continue;
 
                         var splitGame = line.Split(';');
-                        if (splitGame.Length > 1)
+                        if (splitGame.Length > 1 && IsUsableGameRow(splitGame))
                         {
                             newGames.Add(splitGame);
                         }
@@ -164,13 +173,19 @@ namespace AndroidSideloader
                 {
                     _ = Logger.Log("Game list file not found in extracted metadata.", LogLevel.WARNING);
                 }
-
-                SafeDeleteDirectory(metaRoot);
             }
             catch (Exception e)
             {
                 _ = Logger.Log(e.Message);
                 _ = Logger.Log(e.StackTrace);
+            }
+            finally
+            {
+                // Remove the extracted meta folder (including any upload.config copy) even if processing failed
+                if (metaRootToClean != null)
+                {
+                    SafeDeleteDirectory(metaRootToClean);
+                }
             }
         }
 
@@ -210,12 +225,27 @@ namespace AndroidSideloader
                     }
 
                     var splitGame = line.Split(new[] { ';' }, StringSplitOptions.None);
-                    if (splitGame.Length > 1)
+                    if (splitGame.Length > 1 && IsUsableGameRow(splitGame))
                     {
                         games.Add(splitGame);
                     }
                 }
             }
+        }
+
+        // Release and package names from the game list end up in folder names, paths and device
+        // commands, so a row is only kept if both are safe to use there.
+        private static bool IsUsableGameRow(string[] row)
+        {
+            string releaseName = row.Length > ReleaseNameIndex ? row[ReleaseNameIndex] : null;
+            string packageName = row.Length > PackageNameIndex ? row[PackageNameIndex] : null;
+            if (SafePaths.IsSafeName(releaseName) && SafePaths.IsValidPackageName(packageName))
+            {
+                return true;
+            }
+
+            _ = Logger.Log($"Skipping game list entry with an unusable release or package name: '{releaseName}' / '{packageName}'", LogLevel.WARNING);
+            return false;
         }
 
         // Scan cache model
@@ -326,7 +356,7 @@ namespace AndroidSideloader
                         proc.WaitForExit(10000);
 
                         var nameMatch = Regex.Match(aaptOutput, @"package:\s+name='([^']+)'");
-                        if (nameMatch.Success)
+                        if (nameMatch.Success && SafePaths.IsValidPackageName(nameMatch.Groups[1].Value))
                             packageName = nameMatch.Groups[1].Value;
 
                         var vcMatch = Regex.Match(aaptOutput, @"versionCode='(\d+)'");
@@ -349,7 +379,7 @@ namespace AndroidSideloader
                     foreach (var sub in subDirs)
                     {
                         string subName = Path.GetFileName(sub);
-                        if (subName.Contains(".") && !subName.StartsWith("."))
+                        if (SafePaths.IsValidPackageName(subName))
                         {
                             packageName = subName;
                             break;
@@ -358,8 +388,17 @@ namespace AndroidSideloader
                 }
                 catch { }
 
-                if (string.IsNullOrEmpty(packageName))
+                if (string.IsNullOrEmpty(packageName) &&
+                    SafePaths.IsValidPackageName(Path.GetFileNameWithoutExtension(info.ApkFile)))
+                {
                     packageName = Path.GetFileNameWithoutExtension(info.ApkFile);
+                }
+            }
+
+            if (string.IsNullOrEmpty(packageName))
+            {
+                _ = Logger.Log($"Skipping local folder '{info.FolderName}': no valid package name found", LogLevel.WARNING);
+                return null;
             }
 
             string releaseName = info.FolderName;
@@ -486,13 +525,30 @@ namespace AndroidSideloader
                 if (folderName.StartsWith(".") || folderName.StartsWith("_"))
                     continue;
 
+                // The folder name becomes the release name, used in paths later
+                if (!SafePaths.IsSafeName(folderName))
+                {
+                    _ = Logger.Log($"Skipping local folder with an unusable name: '{folderName}'", LogLevel.WARNING);
+                    continue;
+                }
+
                 // Fast path: if cache has this folder AND has an APK filename,
                 // check with a single File.Exists() instead of enumerating the directory.
                 string apkFile = null;
                 ScanCacheEntry cached = null;
 
+                // The cache file sits in the download folder and can be edited, so an entry with an
+                // unusable package or APK name is treated as missing and the folder is scanned again
                 if (cache.TryGetValue(folderName, out cached) &&
-                    !string.IsNullOrEmpty(cached.ApkFileName))
+                    !(cached != null &&
+                      SafePaths.IsValidPackageName(cached.PackageName) &&
+                      SafePaths.IsSafeName(cached.ApkFileName) &&
+                      cached.ApkFileName.EndsWith(".apk", StringComparison.OrdinalIgnoreCase)))
+                {
+                    cached = null;
+                }
+
+                if (cached != null)
                 {
                     string candidatePath = Path.Combine(dir, cached.ApkFileName);
                     if (File.Exists(candidatePath))
@@ -713,6 +769,48 @@ namespace AndroidSideloader
             {
                 Logger.Log($"Fallback delete also failed for {path}: {ex.Message}", LogLevel.ERROR);
             }
+        }
+
+        // upload.config arrives inside meta.7z, so users never wrote it. Refuse any option that makes rclone
+        // run a program (the sftp "ssh" option, "command", "*_command"), and encrypted configs we can't inspect.
+        private static bool IsSafeUploadConfig(string path, out string reason)
+        {
+            reason = null;
+            string[] lines;
+            try
+            {
+                lines = File.ReadAllLines(path);
+            }
+            catch (Exception ex)
+            {
+                reason = $"could not read it ({ex.Message})";
+                return false;
+            }
+
+            foreach (string rawLine in lines)
+            {
+                string line = rawLine.Trim();
+                if (line.StartsWith("RCLONE_ENCRYPT_", StringComparison.Ordinal))
+                {
+                    reason = "it is encrypted and can't be checked";
+                    return false;
+                }
+
+                int eq = line.IndexOf('=');
+                if (eq <= 0 || line.StartsWith("#") || line.StartsWith(";"))
+                {
+                    continue;
+                }
+
+                string key = line.Substring(0, eq).Trim().ToLowerInvariant().Replace('-', '_');
+                if (key == "ssh" || key == "command" || key.EndsWith("_command", StringComparison.Ordinal))
+                {
+                    reason = $"it sets '{key}', which makes rclone run a program";
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         // Move directory only if source exists

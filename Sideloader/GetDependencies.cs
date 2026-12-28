@@ -22,40 +22,35 @@ namespace AndroidSideloader
 
             WebClient client = new WebClient();
             ServicePointManager.Expect100Continue = true;
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13;
             var currentAccessedWebsite = "";
             try
             {
-                if (!File.Exists("Sideloader Launcher.exe"))
+                if (!Integrity.VerifySha256("Sideloader Launcher.exe", Integrity.GetPinnedSha256("Sideloader Launcher.exe")))
                 {
+                    if (File.Exists("Sideloader Launcher.exe")) File.Delete("Sideloader Launcher.exe");
                     currentAccessedWebsite = "github";
-                    _ = Logger.Log($"Missing 'Sideloader Launcher.exe'. Attempting to download from {currentAccessedWebsite}");
-                    DownloadFileWithDnsFallback(client, $"https://github.com/{MainForm.repo}/raw/{MainForm.repo_branch}/Sideloader%20Launcher.exe", "Sideloader Launcher.exe");
+                    _ = Logger.Log($"Missing or invalid 'Sideloader Launcher.exe'. Attempting to download from {currentAccessedWebsite}");
+                    DownloadVerified(client, $"https://github.com/{MainForm.repo}/raw/{MainForm.dependency_branch}/Sideloader%20Launcher.exe", "Sideloader Launcher.exe", "Sideloader Launcher.exe");
                     _ = Logger.Log($"'Sideloader Launcher.exe' download successful");
                 }
 
-                if (!File.Exists("Rookie Offline.cmd"))
+                if (!Integrity.VerifySha256("Rookie Offline.cmd", Integrity.GetPinnedSha256("Rookie Offline.cmd")))
                 {
+                    if (File.Exists("Rookie Offline.cmd")) File.Delete("Rookie Offline.cmd");
                     currentAccessedWebsite = "github";
                     _ = Logger.Log($"Missing 'Rookie Offline.cmd'. Attempting to download from {currentAccessedWebsite}");
-                    DownloadFileWithDnsFallback(client, $"https://github.com/{MainForm.repo}/raw/{MainForm.repo_branch}/Rookie%20Offline.cmd", "Rookie Offline.cmd");
+                    DownloadVerified(client, $"https://github.com/{MainForm.repo}/raw/{MainForm.dependency_branch}/Rookie%20Offline.cmd", "Rookie Offline.cmd", "Rookie Offline.cmd");
                     _ = Logger.Log($"'Rookie Offline.cmd' download successful");
                 }
 
-                if (!File.Exists("CleanupInstall.cmd"))
+                if (!Integrity.VerifySha256("CleanupInstall.cmd", Integrity.GetPinnedSha256("CleanupInstall.cmd")))
                 {
+                    if (File.Exists("CleanupInstall.cmd")) File.Delete("CleanupInstall.cmd");
                     currentAccessedWebsite = "github";
                     _ = Logger.Log($"Missing 'CleanupInstall.cmd'. Attempting to download from {currentAccessedWebsite}");
-                    DownloadFileWithDnsFallback(client, $"https://github.com/{MainForm.repo}/raw/{MainForm.repo_branch}/CleanupInstall.cmd", "CleanupInstall.cmd");
+                    DownloadVerified(client, $"https://github.com/{MainForm.repo}/raw/{MainForm.dependency_branch}/CleanupInstall.cmd", "CleanupInstall.cmd", "CleanupInstall.cmd");
                     _ = Logger.Log($"'CleanupInstall.cmd' download successful");
-                }
-
-                if (!File.Exists("AddDefenderExceptions.ps1"))
-                {
-                    currentAccessedWebsite = "github";
-                    _ = Logger.Log($"Missing 'AddDefenderExceptions.ps1'. Attempting to download from {currentAccessedWebsite}");
-                    DownloadFileWithDnsFallback(client, $"https://github.com/{MainForm.repo}/raw/{MainForm.repo_branch}/AddDefenderExceptions.ps1", "AddDefenderExceptions.ps1");
-                    _ = Logger.Log($"'AddDefenderExceptions.ps1' download successful");
                 }
             }
             catch (Exception ex)
@@ -77,9 +72,16 @@ namespace AndroidSideloader
 
                     currentAccessedWebsite = "github";
                     _ = Logger.Log($"Missing adb within {platformToolsDir}. Attempting to download from {currentAccessedWebsite}");
-                    DownloadFileWithDnsFallback(client, $"https://github.com/{MainForm.repo}/raw/{MainForm.repo_branch}/dependencies.7z", "dependencies.7z");
-                    Utilities.Zip.ExtractFile(Path.Combine(Environment.CurrentDirectory, "dependencies.7z"), platformToolsDir);
-                    File.Delete("dependencies.7z");
+                    string depsArchive = Path.Combine(Environment.CurrentDirectory, "dependencies.7z");
+                    try
+                    {
+                        DownloadVerified(client, $"https://github.com/{MainForm.repo}/raw/{MainForm.dependency_branch}/dependencies.7z", depsArchive, "dependencies.7z");
+                        Utilities.Zip.ExtractFile(depsArchive, platformToolsDir);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(depsArchive)) File.Delete(depsArchive); } catch { }
+                    }
                     _ = Logger.Log($"adb download successful");
                 }
             }
@@ -90,7 +92,7 @@ namespace AndroidSideloader
                 Application.Exit();
             }
 
-            string wantedRcloneVersion = "1.72.1";
+            string wantedRcloneVersion = "1.76.0";
             bool rcloneSuccess = false;
 
             rcloneSuccess = downloadRclone(wantedRcloneVersion, false);
@@ -140,9 +142,92 @@ namespace AndroidSideloader
             using (var client = new WebClient())
             {
                 ServicePointManager.Expect100Continue = true;
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13;
                 DownloadFileWithDnsFallback(client, url, localPath);
             }
+        }
+
+        // Downloads to "<localPath>.tmp", checks it against the SHA-256 pinned for remoteFileName,
+        // then moves it into place. Throws (and leaves nothing behind) if the check fails.
+        public static void DownloadVerified(WebClient client, string url, string localPath, string remoteFileName)
+        {
+            string tempPath = localPath + ".tmp";
+            try
+            {
+                if (File.Exists(tempPath)) File.Delete(tempPath);
+                DownloadFileWithDnsFallback(client, url, tempPath);
+                Integrity.VerifyPinnedOrDelete(tempPath, remoteFileName);
+
+                if (File.Exists(localPath)) File.Delete(localPath);
+                File.Move(tempPath, localPath);
+            }
+            finally
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            }
+        }
+
+        public static void DownloadVerified(string url, string localPath, string remoteFileName)
+        {
+            using (var client = new WebClient())
+            {
+                ServicePointManager.Expect100Continue = true;
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13;
+                DownloadVerified(client, url, localPath, remoteFileName);
+            }
+        }
+
+        private static readonly object DeviceAaptLock = new object();
+        // Set after a failed download, so it isn't retried (and logged) for every unknown app this session
+        private static bool _deviceAaptDownloadFailed;
+
+        // Returns the local path of the arm64 aapt that runs on the headset, downloading it on first use.
+        // Returns null if it can't be had. Not run at startup; blocks on network I/O, so never call on the UI thread.
+        public static string EnsureDeviceAapt()
+        {
+            const string remoteName = "aapt-arm64";
+            string localPath = Path.Combine(Environment.CurrentDirectory, "platform-tools", remoteName);
+
+            lock (DeviceAaptLock)
+            {
+                try
+                {
+                    if (File.Exists(localPath))
+                    {
+                        if (Integrity.VerifySha256(localPath, Integrity.GetPinnedSha256(remoteName)))
+                        {
+                            return localPath;
+                        }
+                        _ = Logger.Log($"'{remoteName}' does not match its pinned hash; downloading it again", LogLevel.WARNING);
+                        File.Delete(localPath);
+                    }
+
+                    if (_deviceAaptDownloadFailed)
+                    {
+                        return null;
+                    }
+
+                    _ = Directory.CreateDirectory(Path.GetDirectoryName(localPath));
+                    _ = Logger.Log($"Missing '{remoteName}'. Attempting to download from github");
+                    DownloadVerified($"https://github.com/{MainForm.repo}/raw/{MainForm.dependency_branch}/dep/{remoteName}", localPath, remoteName);
+                    _ = Logger.Log($"'{remoteName}' download successful");
+                    return localPath;
+                }
+                catch (Exception ex)
+                {
+                    _deviceAaptDownloadFailed = true;
+                    _ = Logger.Log($"Unable to get '{remoteName}' (not retrying this session): {ex.Message}", LogLevel.WARNING);
+                    return null;
+                }
+            }
+        }
+
+        // Creates an empty, uniquely named staging folder under %TEMP% for extracting downloads
+        private static string CreateStagingDirectory(string purpose)
+        {
+            string dir = Path.Combine(Path.GetTempPath(), $"rookie-{purpose}-{Guid.NewGuid():N}");
+            _ = Directory.CreateDirectory(dir);
+            return dir;
         }
 
         // Downloads WebView2 runtime if not present
@@ -158,35 +243,38 @@ namespace AndroidSideloader
             if (!runtimeExists)
             {
                 string archivePath = Path.Combine(Environment.CurrentDirectory, "runtimes.7z");
-                string tempArchivePath = archivePath + ".tmp";
+                string stagingDir = null;
 
                 try
                 {
                     _ = Logger.Log("Missing WebView2 runtime. Attempting to download...");
 
-                    // Clean up any leftover archives from a previous failed attempt
+                    // Clean up any leftover archive from a previous failed attempt
                     try { if (File.Exists(archivePath)) File.Delete(archivePath); } catch { }
-                    try { if (File.Exists(tempArchivePath)) File.Delete(tempArchivePath); } catch { }
 
-                    // Download to a temp file first so a failed download never leaves
-                    // a corrupt archive at the final path
-                    DownloadFileWithDnsFallback(
-                        $"https://github.com/{MainForm.repo}/raw/{MainForm.repo_branch}/runtimes.7z",
-                        tempArchivePath);
+                    DownloadVerified(
+                        $"https://github.com/{MainForm.repo}/raw/{MainForm.dependency_branch}/runtimes.7z",
+                        archivePath,
+                        "runtimes.7z");
 
-                    // Verify the download produced a valid file (runtimes.7z is ~1 MB+)
-                    if (!File.Exists(tempArchivePath) || new FileInfo(tempArchivePath).Length < 1024)
-                    {
-                        _ = Logger.Log("Downloaded runtimes.7z is missing or too small — aborting extraction", LogLevel.ERROR);
-                        try { if (File.Exists(tempArchivePath)) File.Delete(tempArchivePath); } catch { }
-                        return;
-                    }
-
-                    // Rename to final path only after successful download
-                    File.Move(tempArchivePath, archivePath);
-
+                    // Extract into a staging folder and copy only the loader DLLs we expect
                     _ = Logger.Log("Extracting WebView2 runtime...");
-                    Utilities.Zip.ExtractFile(archivePath, Environment.CurrentDirectory);
+                    stagingDir = CreateStagingDirectory("runtimes");
+                    Utilities.Zip.ExtractFile(archivePath, stagingDir);
+
+                    foreach (string rid in new[] { "win-arm64", "win-x64", "win-x86" })
+                    {
+                        string relative = Path.Combine("runtimes", rid, "native", "WebView2Loader.dll");
+                        string source = Path.Combine(stagingDir, relative);
+                        string dest = Path.Combine(Environment.CurrentDirectory, relative);
+                        if (!File.Exists(source))
+                        {
+                            _ = Logger.Log($"runtimes.7z is missing {relative}", LogLevel.ERROR);
+                            continue;
+                        }
+                        _ = Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                        File.Copy(source, dest, true);
+                    }
 
                     // Verify extraction actually produced the expected DLLs
                     bool extractionOk = File.Exists(webView2LoaderX86) && File.Exists(webView2LoaderX64) && File.Exists(webView2LoaderArm64);
@@ -205,9 +293,9 @@ namespace AndroidSideloader
                 }
                 finally
                 {
-                    // Always clean up archive files so a corrupt download is never left behind
+                    // Always clean up so a corrupt download is never left behind
                     try { if (File.Exists(archivePath)) File.Delete(archivePath); } catch { }
-                    try { if (File.Exists(tempArchivePath)) File.Delete(tempArchivePath); } catch { }
+                    if (stagingDir != null) FileSystemUtilities.TryDeleteDirectory(stagingDir);
                 }
             }
         }
@@ -221,7 +309,7 @@ namespace AndroidSideloader
 
                 WebClient client = new WebClient();
                 ServicePointManager.Expect100Continue = true;
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13;
 
                 _ = Logger.Log($"Checking for Local rclone...");
                 string dirRclone = Path.Combine(Environment.CurrentDirectory, "rclone");
@@ -256,54 +344,42 @@ namespace AndroidSideloader
 
                 if (updateRclone == true)
                 {
-                    // Preserve download.config if it exists
-                    string configPath = Path.Combine(dirRclone, "download.config");
-                    string tempConfigPath = Path.Combine(Environment.CurrentDirectory, "download.config.bak");
-                    bool hasConfig = false;
-
-                    if (File.Exists(configPath))
-                    {
-                        _ = Logger.Log("Preserving download.config before update");
-                        File.Copy(configPath, tempConfigPath, true);
-                        hasConfig = true;
-                    }
-
+                    // Only rclone.exe is replaced, so download.config and other files in the folder are left untouched
                     string architecture = Environment.Is64BitOperatingSystem ? "amd64" : "386";
-                    string url = $"https://downloads.rclone.org/v{wantedRcloneVersion}/rclone-v{wantedRcloneVersion}-windows-{architecture}.zip";
+                    string zipName = $"rclone-v{wantedRcloneVersion}-windows-{architecture}.zip";
+                    string url = $"https://downloads.rclone.org/v{wantedRcloneVersion}/{zipName}";
                     if (useFallback == true)
                     {
                         _ = Logger.Log($"Using git fallback for rclone download");
-                        url = $"https://raw.githubusercontent.com/{MainForm.repo}/{MainForm.repo_branch}/dep/rclone-v{wantedRcloneVersion}-windows-{architecture}.zip";
+                        url = $"https://raw.githubusercontent.com/{MainForm.repo}/{MainForm.dependency_branch}/dep/{zipName}";
                     }
                     _ = Logger.Log($"Downloading rclone from {url}");
 
-                    _ = Logger.Log("Begin download rclone");
-                    DownloadFileWithDnsFallback(client, url, "rclone.zip");
-                    _ = Logger.Log("Complete download rclone");
-
-                    _ = Logger.Log($"Extract {Environment.CurrentDirectory}\\rclone.zip");
-                    Utilities.Zip.ExtractFile(Path.Combine(Environment.CurrentDirectory, "rclone.zip"), Environment.CurrentDirectory);
-                    string dirExtractedRclone = Path.Combine(Environment.CurrentDirectory, $"rclone-v{wantedRcloneVersion}-windows-{architecture}");
-                    File.Delete("rclone.zip");
-                    _ = Logger.Log("rclone extracted. Moving files");
-
-                    foreach (string file in Directory.GetFiles(dirExtractedRclone))
+                    string rcloneZip = Path.Combine(Environment.CurrentDirectory, "rclone.zip");
+                    string stagingDir = null;
+                    try
                     {
-                        string fileName = Path.GetFileName(file);
-                        string destFile = Path.Combine(dirRclone, fileName);
-                        if (File.Exists(destFile))
+                        _ = Logger.Log("Begin download rclone");
+                        DownloadVerified(client, url, rcloneZip, zipName);
+                        _ = Logger.Log("Complete download rclone");
+
+                        // Extract into a staging folder and copy only rclone.exe
+                        stagingDir = CreateStagingDirectory("rclone");
+                        _ = Logger.Log($"Extract {rcloneZip}");
+                        Utilities.Zip.ExtractFile(rcloneZip, stagingDir);
+
+                        string extractedExe = Path.Combine(stagingDir, $"rclone-v{wantedRcloneVersion}-windows-{architecture}", "rclone.exe");
+                        if (!File.Exists(extractedExe))
                         {
-                            File.Delete(destFile);
+                            throw new FileNotFoundException("rclone.exe not found in downloaded archive", extractedExe);
                         }
-                        File.Move(file, destFile);
+                        _ = Logger.Log("rclone extracted. Copying rclone.exe");
+                        File.Copy(extractedExe, pathToRclone, true);
                     }
-                    FileSystemUtilities.TryDeleteDirectory(dirExtractedRclone);
-
-                    // Restore download.config if it was backed up
-                    if (hasConfig && File.Exists(tempConfigPath))
+                    finally
                     {
-                        _ = Logger.Log("Restoring download.config after update");
-                        File.Move(tempConfigPath, configPath);
+                        try { if (File.Exists(rcloneZip)) File.Delete(rcloneZip); } catch { }
+                        if (stagingDir != null) FileSystemUtilities.TryDeleteDirectory(stagingDir);
                     }
 
                     _ = Logger.Log($"rclone download successful");

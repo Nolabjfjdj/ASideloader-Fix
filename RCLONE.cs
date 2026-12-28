@@ -35,7 +35,7 @@ namespace AndroidSideloader
                 }
                 catch (Exception ex)
                 {
-                    _ = Logger.Log($"Exception occured while attempting to shut down RCLONE with exception message: {ex.Message}", LogLevel.ERROR);
+                    _ = Logger.Log($"Exception occurred while attempting to shut down RCLONE with exception message: {ex.Message}", LogLevel.ERROR);
                 }
             }
         }
@@ -46,7 +46,7 @@ namespace AndroidSideloader
             string PwTxtPath = Path.Combine(Environment.CurrentDirectory, "rclone\\pw.txt");
             if (File.Exists(PwTxtPath))
             {
-                rclonepw = File.ReadAllText(PwTxtPath);
+                rclonepw = File.ReadAllText(PwTxtPath).TrimEnd('\r', '\n');
             }
         }
 
@@ -56,6 +56,19 @@ namespace AndroidSideloader
         public static string rclonepw = "";
 
         private static readonly Process rclone = new Process();
+
+        // The rclone Process is shared by every command here, so clear the password when a command doesn't use it.
+        private static void SetConfigPassword(string password)
+        {
+            if (string.IsNullOrEmpty(password))
+            {
+                rclone.StartInfo.EnvironmentVariables.Remove("RCLONE_CONFIG_PASS");
+            }
+            else
+            {
+                rclone.StartInfo.EnvironmentVariables["RCLONE_CONFIG_PASS"] = password;
+            }
+        }
 
         // Run an RCLONE Command that accesses the Download Config.
         public static ProcessOutput runRcloneCommand_DownloadConfig(string command)
@@ -84,11 +97,14 @@ namespace AndroidSideloader
                 command += " --contimeout 5s --timeout 10s --retries 0 --low-level-retries 1";
             }
 
-            // set rclonepw
+            // set rclonepw (rclone reads the config password from RCLONE_CONFIG_PASS)
             if (rclonepw.Length > 0)
             {
                 command += " --ask-password=false";
             }
+            SetConfigPassword(rclonepw);
+            // The rclone Process is shared: never send the public mirror's key to a download.config remote.
+            MirrorKeyProvider.ClearRcloneKey(rclone.StartInfo.Environment);
 
             string logcmd = Utilities.StringUtilities.RemoveEverythingBeforeFirst(command, "rclone.exe");
             if (logcmd.Contains($"\"{settings.CurrentLogPath}\""))
@@ -202,6 +218,8 @@ namespace AndroidSideloader
             {
                 command += $" --config {uploadConfigPath}";
             }
+            SetConfigPassword(null);
+            MirrorKeyProvider.ClearRcloneKey(rclone.StartInfo.Environment);
 
             string logcmd = Utilities.StringUtilities.RemoveEverythingBeforeFirst(command, "rclone.exe");
             if (logcmd.Contains($"\"{settings.CurrentLogPath}\""))
@@ -270,16 +288,24 @@ namespace AndroidSideloader
             return prcoutput;
         }
 
-        public static ProcessOutput runRcloneCommand_PublicConfig(string command)
+        public static ProcessOutput runRcloneCommand_PublicConfig(string command, bool isRetry = false)
         {
             if (MainForm.isOffline)
             {
                 return new ProcessOutput("", "No internet");
             }
 
+            if (MirrorGate.IsBackedOff(out TimeSpan pausedFor))
+            {
+                _ = Logger.Log($"Public mirror is backed off for {pausedFor.TotalSeconds:0} s more; not running: {command}", LogLevel.WARNING);
+                return new ProcessOutput("Failed to fetch from public mirror.", MirrorGate.PausedMessage(pausedFor));
+            }
+
             ProcessOutput prcoutput = new ProcessOutput();
+            string originalCommand = command;
             // Rclone output is unicode, else it will show garbage instead of unicode characters
             rclone.StartInfo.StandardOutputEncoding = Encoding.UTF8;
+            SetConfigPassword(null);
 
             string logcmd = Utilities.StringUtilities.RemoveEverythingBeforeFirst(command, "rclone.exe");
             if (logcmd.Contains($"\"{settings.CurrentLogPath}\""))
@@ -296,8 +322,14 @@ namespace AndroidSideloader
 
             _ = Logger.Log($"Running Rclone command: {logcmd}");
 
-            //set http source & args
-            command += $" --http-url {MainForm.PublicConfigFile.BaseUri} {MainForm.PublicMirrorExtraArgs}";
+            //set http source & args (key is short-lived; see MirrorKeyProvider)
+            string apiKey = MirrorKeyProvider.GetApiKey();
+            string baseUri = MirrorKeyProvider.GetBaseUri(MainForm.PublicConfigFile.BaseUri);
+            if (!MirrorKeyProvider.TryBuildRcloneArgs(apiKey, baseUri, rclone.StartInfo.Environment, out string mirrorArgs, out string argsError))
+            {
+                return new ProcessOutput("Failed to fetch from public mirror.", "Failed to fetch from public mirror.\n" + argsError);
+            }
+            command += $" --http-url {ProcessArgs.Quote(baseUri)} {mirrorArgs}";
             rclone.StartInfo.FileName = Path.Combine(Environment.CurrentDirectory, "rclone", "rclone.exe");
             rclone.StartInfo.Arguments = command;
             rclone.StartInfo.RedirectStandardInput = true;
@@ -314,14 +346,47 @@ namespace AndroidSideloader
                 rclone.StartInfo.CreateNoWindow = false;
             }
             rclone.StartInfo.UseShellExecute = false;
-            _ = rclone.Start();
-            rclone.StandardInput.WriteLine(command);
-            rclone.StandardInput.Flush();
-            rclone.StandardInput.Close();
 
-            string output = rclone.StandardOutput.ReadToEnd();
-            string error = rclone.StandardError.ReadToEnd();
-            rclone.WaitForExit();
+            string output;
+            string error;
+            int exitCode;
+            using (IDisposable slot = MirrorGate.EnterProcessSlot())
+            {
+                if (slot == null)
+                {
+                    return new ProcessOutput("Failed to fetch from public mirror.", "Failed to fetch from public mirror.\nToo many public mirror requests are running; try again shortly.");
+                }
+
+                _ = rclone.Start();
+                rclone.StandardInput.WriteLine(command);
+                rclone.StandardInput.Flush();
+                rclone.StandardInput.Close();
+
+                output = rclone.StandardOutput.ReadToEnd();
+                error = rclone.StandardError.ReadToEnd();
+                rclone.WaitForExit();
+                exitCode = rclone.ExitCode;
+            }
+
+            // Back off after the mirror answered with an error. A 403 is retried once, and only with a new key.
+            if (MirrorKeyProvider.Is403(error))
+            {
+                if (!isRetry && MirrorKeyProvider.RefreshAfter403(apiKey))
+                {
+                    _ = Logger.Log("Retrying public mirror request with a new API key");
+                    return runRcloneCommand_PublicConfig(originalCommand, isRetry: true);
+                }
+                MirrorKeyProvider.MarkRejected(apiKey);
+                MirrorGate.ReportFailure("returned 403");
+            }
+            else if (MirrorGate.IsThrottleOrServerError(error))
+            {
+                MirrorGate.ReportFailure("returned 429 or a server error");
+            }
+            else if (exitCode == 0)
+            {
+                MirrorGate.ReportSuccess();
+            }
 
             if (error.Contains("There is not enough space"))
             {

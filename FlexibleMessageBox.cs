@@ -72,6 +72,15 @@ namespace JR.Utils.GUI.Forms
             return FlexibleMessageBoxForm.Show(owner, text, caption, buttons, icon, defaultButton);
         }
 
+        /// <summary>
+        /// Shows a two-button dialog with caller-supplied button labels (use '&amp;' for a mnemonic).
+        /// Returns <see cref="DialogResult.Yes"/> for the first button and <see cref="DialogResult.No"/> for the second.
+        /// </summary>
+        public static DialogResult Show(IWin32Window owner, string text, string caption, string yesText, string noText, MessageBoxDefaultButton defaultButton)
+        {
+            return FlexibleMessageBoxForm.Show(owner, text, caption, MessageBoxButtons.YesNo, MessageBoxIcon.None, defaultButton, yesText, noText);
+        }
+
         #endregion
 
         #region Internal form class
@@ -549,7 +558,6 @@ namespace JR.Utils.GUI.Forms
             #region Private members
 
             private MessageBoxDefaultButton defaultButton;
-            private int visibleButtonsCount;
             private readonly TwoLetterISOLanguageID languageID = TwoLetterISOLanguageID.en;
 
             #endregion
@@ -695,7 +703,6 @@ namespace JR.Utils.GUI.Forms
                 switch (buttons)
                 {
                     case MessageBoxButtons.AbortRetryIgnore:
-                        flexibleMessageBoxForm.visibleButtonsCount = 3;
                         flexibleMessageBoxForm.button1.Visible = true;
                         flexibleMessageBoxForm.button1.Text = flexibleMessageBoxForm.GetButtonText(ButtonID.ABORT);
                         flexibleMessageBoxForm.button1.DialogResult = DialogResult.Abort;
@@ -709,7 +716,6 @@ namespace JR.Utils.GUI.Forms
                         break;
 
                     case MessageBoxButtons.OKCancel:
-                        flexibleMessageBoxForm.visibleButtonsCount = 2;
                         flexibleMessageBoxForm.button2.Visible = true;
                         flexibleMessageBoxForm.button2.Text = flexibleMessageBoxForm.GetButtonText(ButtonID.OK);
                         flexibleMessageBoxForm.button2.DialogResult = DialogResult.OK;
@@ -720,7 +726,6 @@ namespace JR.Utils.GUI.Forms
                         break;
 
                     case MessageBoxButtons.RetryCancel:
-                        flexibleMessageBoxForm.visibleButtonsCount = 2;
                         flexibleMessageBoxForm.button2.Visible = true;
                         flexibleMessageBoxForm.button2.Text = flexibleMessageBoxForm.GetButtonText(ButtonID.RETRY);
                         flexibleMessageBoxForm.button2.DialogResult = DialogResult.Retry;
@@ -731,7 +736,6 @@ namespace JR.Utils.GUI.Forms
                         break;
 
                     case MessageBoxButtons.YesNo:
-                        flexibleMessageBoxForm.visibleButtonsCount = 2;
                         flexibleMessageBoxForm.button2.Visible = true;
                         flexibleMessageBoxForm.button2.Text = flexibleMessageBoxForm.GetButtonText(ButtonID.YES);
                         flexibleMessageBoxForm.button2.DialogResult = DialogResult.Yes;
@@ -742,7 +746,6 @@ namespace JR.Utils.GUI.Forms
                         break;
 
                     case MessageBoxButtons.YesNoCancel:
-                        flexibleMessageBoxForm.visibleButtonsCount = 3;
                         flexibleMessageBoxForm.button1.Visible = true;
                         flexibleMessageBoxForm.button1.Text = flexibleMessageBoxForm.GetButtonText(ButtonID.YES);
                         flexibleMessageBoxForm.button1.DialogResult = DialogResult.Yes;
@@ -757,7 +760,6 @@ namespace JR.Utils.GUI.Forms
 
                     case MessageBoxButtons.OK:
                     default:
-                        flexibleMessageBoxForm.visibleButtonsCount = 1;
                         flexibleMessageBoxForm.button3.Visible = true;
                         flexibleMessageBoxForm.button3.Text = flexibleMessageBoxForm.GetButtonText(ButtonID.OK);
                         flexibleMessageBoxForm.button3.DialogResult = DialogResult.OK;
@@ -773,26 +775,24 @@ namespace JR.Utils.GUI.Forms
 
             private void FlexibleMessageBoxForm_Shown(object sender, EventArgs e)
             {
-                int buttonIndexToFocus;
-                switch (defaultButton)
+                // Bring the box in front of Rookie's other windows so it can't open hidden behind one and
+                // leave the main window looking frozen. Windows won't let it take focus from another app;
+                // Show() flashes the taskbar button for that case. Done before the default button gets focus.
+                BringToFront();
+                Activate();
+
+                // Button1 keeps its long-standing behaviour: in one- and two-button layouts button1 is
+                // hidden, so focus stays on the first tab stop (the last button, e.g. "No").
+                if (defaultButton != MessageBoxDefaultButton.Button2 && defaultButton != MessageBoxDefaultButton.Button3)
                 {
-                    case MessageBoxDefaultButton.Button1:
-                    default:
-                        buttonIndexToFocus = 1;
-                        break;
-                    case MessageBoxDefaultButton.Button2:
-                        buttonIndexToFocus = 2;
-                        break;
-                    case MessageBoxDefaultButton.Button3:
-                        buttonIndexToFocus = 3;
-                        break;
+                    _ = button1.Focus();
+                    return;
                 }
 
-                if (buttonIndexToFocus > visibleButtonsCount)
-                    buttonIndexToFocus = visibleButtonsCount;
-
-                Button buttonToFocus = buttonIndexToFocus == 3 ? button3 : buttonIndexToFocus == 2 ? button2 : button1;
-                _ = buttonToFocus.Focus();
+                // Button2/Button3 count visible buttons, so in a Yes/No dialog Button2 is "No".
+                Button[] visibleButtons = new[] { button1, button2, button3 }.Where(b => b.Visible).ToArray();
+                int index = Math.Min(defaultButton == MessageBoxDefaultButton.Button3 ? 2 : 1, visibleButtons.Length - 1);
+                _ = visibleButtons[index].Focus();
             }
 
             private void richTextBoxMessage_LinkClicked(object sender, LinkClickedEventArgs e)
@@ -800,7 +800,7 @@ namespace JR.Utils.GUI.Forms
                 try
                 {
                     Cursor.Current = Cursors.WaitCursor;
-                    _ = Process.Start(e.LinkText);
+                    AndroidSideloader.Utilities.GeneralUtilities.OpenWebLink(e.LinkText);
                 }
                 finally
                 {
@@ -839,7 +839,7 @@ namespace JR.Utils.GUI.Forms
 
             #region Public show function
 
-            public static DialogResult Show(IWin32Window owner, string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon, MessageBoxDefaultButton defaultButton)
+            public static DialogResult Show(IWin32Window owner, string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon, MessageBoxDefaultButton defaultButton, string yesText = null, string noText = null)
             {
                 FlexibleMessageBoxForm flexibleMessageBoxForm = new FlexibleMessageBoxForm
                 {
@@ -851,6 +851,13 @@ namespace JR.Utils.GUI.Forms
                 flexibleMessageBoxForm.titleLabel.Text = caption;
 
                 SetDialogButtons(flexibleMessageBoxForm, buttons, defaultButton);
+                if (buttons == MessageBoxButtons.YesNo)
+                {
+                    if (!string.IsNullOrEmpty(yesText))
+                        flexibleMessageBoxForm.button2.Text = yesText;
+                    if (!string.IsNullOrEmpty(noText))
+                        flexibleMessageBoxForm.button3.Text = noText;
+                }
                 SetDialogIcon(flexibleMessageBoxForm, icon);
 
                 flexibleMessageBoxForm.Font = FONT;

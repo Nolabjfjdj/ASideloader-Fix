@@ -1,12 +1,13 @@
 ﻿using AndroidSideloader.Utilities;
 using JR.Utils.GUI.Forms;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Management;
 using System.Net;
-using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -24,65 +25,260 @@ namespace AndroidSideloader
             foreach (string userJson in UsernameForm.userJsons)
             {
                 UsernameForm.createUserJsonByName(Utilities.GeneralUtilities.randomString(16), userJson);
-                _ = ADB.RunAdbCommandToString("push \"" + Environment.CurrentDirectory + $"\\{userJson}\" " + " /sdcard/");
+                _ = ADB.PushFile(Path.Combine(Environment.CurrentDirectory, userJson), "/sdcard/" + userJson);
                 File.Delete(userJson);
             }
         }
 
-        //List of all installed package names from connected device
-        //public static List<string> InstalledPackageNames = new List<string>();        //Remove folder from device
+        // Folders on the device that must never be deleted as a whole
+        private static readonly HashSet<string> ProtectedRemoteFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "/sdcard/Android/obb", "/sdcard/Android/data", "/sdcard/Android/media"
+        };
+
+        /// <summary>
+        /// True if a recursive delete of the device folder <paramref name="path"/> must be refused:
+        /// a relative path, one containing "..", /sdcard/Android/obb, /sdcard/Android/data,
+        /// /sdcard/Android/media, or anything with fewer than three levels (/, /sdcard, /sdcard/Android, ...).
+        /// /storage/emulated/0 and /storage/self/primary count as /sdcard.
+        /// </summary>
+        internal static bool IsProtectedRemoteFolder(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return true;
+            }
+
+            string normalized = path.Trim().Replace('\\', '/');
+            if (!normalized.StartsWith("/"))
+            {
+                return true;
+            }
+
+            List<string> segments = normalized.Split('/').Where(s => s.Length > 0 && s != ".").ToList();
+            if (segments.Contains(".."))
+            {
+                return true;
+            }
+
+            string joined = "/" + string.Join("/", segments);
+            foreach (string alias in new[] { "/storage/emulated/0", "/storage/self/primary" })
+            {
+                if (joined.Equals(alias, StringComparison.OrdinalIgnoreCase) ||
+                    joined.StartsWith(alias + "/", StringComparison.OrdinalIgnoreCase))
+                {
+                    joined = "/sdcard" + joined.Substring(alias.Length);
+                    break;
+                }
+            }
+
+            int depth = joined.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries).Length;
+            return depth < 3 || ProtectedRemoteFolders.Contains(joined);
+        }
+
+        // Removes a folder on the device, unless it is one of the protected folders above
         public static ProcessOutput RemoveFolder(string path)
         {
-            if (path == "/sdcard/Android/obb/" || path == "sdcard/Android/data/")
+            if (IsProtectedRemoteFolder(path))
             {
-                return null;
+                _ = Logger.Log($"Refused to delete device folder '{path}'", LogLevel.WARNING);
+                return new ProcessOutput("", $"Refused to delete {path} on the device.\n");
             }
-            return ADB.RunAdbCommandToString($"shell rm -r \"{path}\"");
+            // Deleting a large OBB or data folder can take a while
+            return ADB.RunAdbArgs(new[] { "shell", "rm -r " + ADB.ShellQuote(path) }, timeoutMs: ADB.NoTimeout);
         }
 
         public static ProcessOutput RemoveFile(string path)
         {
-            return ADB.RunAdbCommandToString($"shell rm -f \"{path}\"");
+            return ADB.RunAdbArgs(new[] { "shell", "rm -f " + ADB.ShellQuote(path) });
         }
+
+        // adb subcommands an install.txt may use
+        private static readonly HashSet<string> InstallTxtSubcommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "install", "install-multiple", "push", "pull", "shell", "uninstall"
+        };
 
         //For games that require manual install, like having another folder that isnt an obb
         public static ProcessOutput RunADBCommandsFromFile(string path)
         {
-            ProcessOutput output = new ProcessOutput();
-            string[] commands = File.ReadAllLines(path);
-            string currfolder = Path.GetDirectoryName(path);
-            string[] zipz = Directory.GetFiles(currfolder, "*.7z", SearchOption.AllDirectories);
-            foreach (string zip in zipz)
-            {
-                Utilities.Zip.ExtractFile($"{zip}", currfolder);
-            }
-            foreach (string cmd in commands)
-            {
-                if (cmd.StartsWith("adb"))
-                {
-                    string replacement = "";
-                    string pattern = "adb";
-                    replacement = ADB.DeviceID.Length > 1
-                        ? $"{settings.ADBPath} -s {ADB.DeviceID}"
-                        : $"{settings.ADBPath}";
-                    Regex rgx = new Regex(pattern);
-                    string result = rgx.Replace(cmd, replacement);
-                    Program.form.changeTitle($"Running {result}");
-                    _ = Logger.Log($"Logging command: {result} from file: {path}");
-                    output += ADB.RunAdbCommandToStringWOADB(result, path);
-                    if (output.Error.Contains("mkdir"))
-                    {
-                        output.Error = "";
-                    }
+            string currfolder = Path.GetDirectoryName(Path.GetFullPath(path));
 
-                    if (output.Output.Contains("reserved"))
-                    {
-                        output.Output = "";
-                    }
+            if (!TryParseInstallFile(path, currfolder, out List<List<string>> commands, out string parseError))
+            {
+                _ = Logger.Log($"Refusing to run {path}: {parseError}", LogLevel.ERROR);
+                return new ProcessOutput("", $"{Path.GetFileName(path)} was not run: {parseError}\n");
+            }
+
+            if (!ConfirmInstallCommands(path, commands))
+            {
+                _ = Logger.Log($"User declined to run {path}");
+                return new ProcessOutput("", $"{Path.GetFileName(path)} was not run (cancelled).\n");
+            }
+
+            ProcessOutput output = new ProcessOutput();
+            foreach (string zip in Directory.GetFiles(currfolder, "*.7z", SearchOption.TopDirectoryOnly))
+            {
+                Utilities.Zip.ExtractFile(zip, currfolder);
+            }
+            foreach (List<string> args in commands)
+            {
+                string display = "adb " + ProcessArgs.Join(args);
+                Program.form.changeTitle($"Running {display}");
+                _ = Logger.Log($"Running command: {display} from file: {path}");
+                output += string.Equals(args[0], "push", StringComparison.OrdinalIgnoreCase)
+                    ? RunInstallPush(args, currfolder)
+                    : ADB.RunAdbArgs(args, currfolder, timeoutMs: ADB.NoTimeout); // install.txt shell steps may be long
+                if (output.Error.Contains("mkdir"))
+                {
+                    output.Error = "";
+                }
+
+                if (output.Output.Contains("reserved"))
+                {
+                    output.Output = "";
                 }
             }
             output.Output += "Custom install successful!";
             return output;
+        }
+
+        // Runs an install.txt "push LOCAL... REMOTE" through the push helpers, so the target folder is
+        // created first and folders are copied file by file. Options such as --sync are ignored.
+        private static ProcessOutput RunInstallPush(List<string> args, string folder)
+        {
+            List<string> positional = args.Skip(1).Where(a => !a.StartsWith("-")).ToList();
+            if (positional.Count < 2)
+            {
+                return new ProcessOutput("", "push needs a local path and a device path.\n");
+            }
+
+            string remote = positional[positional.Count - 1];
+            List<string> locals = positional.Take(positional.Count - 1).ToList();
+            // Several sources, or a trailing slash, mean REMOTE is the folder they go into
+            bool remoteIsFolder = remote.EndsWith("/") || locals.Count > 1;
+
+            ProcessOutput output = new ProcessOutput();
+            foreach (string local in locals)
+            {
+                // Already checked to be inside the install folder by TryParseInstallFile
+                string localPath = SafePaths.CombineUnder(folder, local);
+                string name = Path.GetFileName(localPath.TrimEnd('\\', '/'));
+
+                if (File.Exists(localPath))
+                {
+                    output += ADB.PushFile(localPath, remoteIsFolder ? remote.TrimEnd('/') + "/" + name : remote);
+                }
+                else if (Directory.Exists(localPath))
+                {
+                    // Like adb: into REMOTE/<name> when REMOTE is (or already exists as) a folder, else as REMOTE
+                    bool into = remoteIsFolder || ADB.RemoteDirectoryExists(remote);
+                    output += ADB.PushDirectory(localPath, into ? remote.TrimEnd('/') + "/" + name : remote);
+                }
+                else
+                {
+                    output += new ProcessOutput("", $"{local} not found, nothing pushed.\n");
+                }
+            }
+            return output;
+        }
+
+        // Parses every adb line of an install.txt. Lines that don't start with "adb" are ignored, as before.
+        // Fails if any adb line is invalid, uses a subcommand outside the allowlist, or names a local
+        // file outside the install.txt folder.
+        private static bool TryParseInstallFile(string path, string folder, out List<List<string>> commands, out string error)
+        {
+            commands = new List<List<string>>();
+            error = null;
+
+            string[] lines;
+            try
+            {
+                lines = File.ReadAllLines(path);
+            }
+            catch (Exception ex)
+            {
+                error = $"could not read the file ({ex.Message})";
+                return false;
+            }
+
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (!line.StartsWith("adb", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (!ADB.ParseAdbCommandLine(line, out List<string> args, out string lineError))
+                {
+                    error = $"line {i + 1}: {lineError}\n{line}";
+                    return false;
+                }
+
+                if (!InstallTxtSubcommands.Contains(args[0]))
+                {
+                    error = $"line {i + 1}: \"adb {args[0]}\" isn't allowed in an install file.\n{line}";
+                    return false;
+                }
+
+                foreach (string local in GetLocalPathArgs(args))
+                {
+                    try
+                    {
+                        _ = SafePaths.CombineUnder(folder, local);
+                    }
+                    catch (UnsafePathException)
+                    {
+                        error = $"line {i + 1}: \"{local}\" is outside the install folder.\n{line}";
+                        return false;
+                    }
+                }
+
+                commands.Add(args);
+            }
+
+            if (commands.Count == 0)
+            {
+                error = "it contains no adb commands.";
+                return false;
+            }
+            return true;
+        }
+
+        // The arguments of an adb command that name files on this PC.
+        private static IEnumerable<string> GetLocalPathArgs(List<string> args)
+        {
+            List<string> positional = args.Skip(1).Where(a => !a.StartsWith("-")).ToList();
+            switch (args[0].ToLowerInvariant())
+            {
+                case "install":
+                case "install-multiple":
+                    return positional;
+                case "push": // push LOCAL... REMOTE
+                    return positional.Take(Math.Max(0, positional.Count - 1));
+                case "pull": // pull REMOTE... [LOCAL]
+                    return positional.Count >= 2 ? positional.Skip(positional.Count - 1) : Enumerable.Empty<string>();
+                default:
+                    return Enumerable.Empty<string>();
+            }
+        }
+
+        // Lists the parsed commands and asks the user before running anything.
+        private static bool ConfirmInstallCommands(string path, List<List<string>> commands)
+        {
+            string list = string.Join("\n", commands.Select(a => "adb " + ProcessArgs.Join(a)));
+            string text = $"{Path.GetFileName(path)} in \"{Path.GetDirectoryName(path)}\" wants to run these commands on your device:\n\n" +
+                          $"{list}\n\n" +
+                          "Only continue if you trust where this file came from. Run them?";
+
+            Func<DialogResult> ask = () => FlexibleMessageBox.Show(Program.form, text, "Run install instructions?",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+
+            DialogResult result = Program.form != null && Program.form.InvokeRequired
+                ? (DialogResult)Program.form.Invoke(ask)
+                : ask();
+            return result == DialogResult.Yes;
         }
 
         //Recursive sideload any apk file
@@ -140,6 +336,11 @@ namespace AndroidSideloader
         // Removes the game package and its OBB + Data Folders.
         public static ProcessOutput UninstallGame(string packagename)
         {
+            if (!ADB.CheckPackageName(packagename, "uninstall"))
+            {
+                return new ProcessOutput("", $"{packagename}: not a valid package name, nothing uninstalled.");
+            }
+
             ProcessOutput output = ADB.UninstallPackage(packagename);
             Program.form.changeTitle("");
             _ = Sideloader.RemoveFolder("/sdcard/Android/obb/" + packagename);
@@ -149,6 +350,11 @@ namespace AndroidSideloader
 
         public static void BackupGame(string packagename)
         {
+            if (!ADB.CheckPackageName(packagename, "back up save data"))
+            {
+                return;
+            }
+
             MainForm.backupFolder = settings.GetEffectiveBackupDir();
             if (!Directory.Exists(MainForm.backupFolder))
             {
@@ -162,7 +368,7 @@ namespace AndroidSideloader
             {
                 _ = Directory.CreateDirectory(CurrBackups);
             }
-            _ = ADB.RunAdbCommandToString($"pull \"/sdcard/Android/data/{packagename}\" \"{CurrBackups}\"");
+            _ = ADB.RunAdbArgs(new[] { "pull", $"/sdcard/Android/data/{packagename}", CurrBackups });
         }
 
         public static ProcessOutput DeleteFile(string GameName)
@@ -170,6 +376,10 @@ namespace AndroidSideloader
             ProcessOutput output = new ProcessOutput("", "");
 
             string packageName = Sideloader.gameNameToPackageName(GameName);
+            if (!ADB.CheckPackageName(packageName, "delete QU settings"))
+            {
+                return output;
+            }
 
             DialogResult dialogResult = FlexibleMessageBox.Show(Program.form, $"Are you sure you want to uninstall custom QU settings for {packageName}? this CANNOT be undone!", "WARNING!", MessageBoxButtons.YesNo);
             if (dialogResult != DialogResult.Yes)
@@ -188,8 +398,12 @@ namespace AndroidSideloader
             _ = new ProcessOutput("", "");
 
             string packageName = Sideloader.gameNameToPackageName(GameName);
+            if (!ADB.CheckPackageName(packageName, "extract the APK"))
+            {
+                return new ProcessOutput("", $"{packageName}: not a valid package name, APK not extracted.\n");
+            }
 
-            ProcessOutput output = ADB.RunAdbCommandToString("shell pm path " + packageName);
+            ProcessOutput output = ADB.RunAdbArgs(new[] { "shell", "pm path " + packageName });
 
             string apkPath = output.Output; //Get apk
 
@@ -201,21 +415,23 @@ namespace AndroidSideloader
                 File.Delete($"{settings.ADBFolder}\\base.apk");
             }
 
-            if (File.Exists($"{settings.MainDir}\\{packageName}\\{packageName}.apk"))
+            string packageDir = SafePaths.CombineUnder(settings.MainDir, packageName);
+            string packageApk = Path.Combine(packageDir, packageName + ".apk");
+            if (File.Exists(packageApk))
             {
-                File.Delete($"{settings.MainDir}\\{packageName}\\{packageName}.apk");
+                File.Delete(packageApk);
             }
 
-            output += ADB.RunAdbCommandToString("pull " + apkPath); //pull apk
+            output += ADB.RunAdbArgs(new[] { "pull", apkPath }); //pull apk
 
-            if (Directory.Exists($"{settings.MainDir}\\{packageName}"))
+            if (Directory.Exists(packageDir))
             {
-                FileSystemUtilities.TryDeleteDirectory($"{settings.MainDir}\\{packageName}");
+                FileSystemUtilities.TryDeleteDirectory(packageDir);
             }
 
-            _ = Directory.CreateDirectory($"{settings.MainDir}\\{packageName}");
+            _ = Directory.CreateDirectory(packageDir);
 
-            File.Move($"{settings.ADBFolder}\\base.apk", $"{settings.MainDir}\\{packageName}\\{packageName}.apk");
+            File.Move($"{settings.ADBFolder}\\base.apk", packageApk);
             return output;
         }
 

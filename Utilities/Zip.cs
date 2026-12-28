@@ -17,6 +17,26 @@ namespace AndroidSideloader.Utilities
     {
         private static readonly SettingsManager settings = SettingsManager.Instance;
 
+        public static string SevenZipPath => Path.Combine(Environment.CurrentDirectory, "7z.exe");
+
+        /// <summary>
+        /// Runs "7z a -mx1 zipPath source" in <paramref name="workingDir"/>, without cmd.exe.
+        /// A relative <paramref name="source"/> such as ".\folder\*" stores entries without the folder prefix.
+        /// </summary>
+        public static ProcessOutput CreateZip(string zipPath, string source, string workingDir)
+        {
+            return GeneralUtilities.RunProcess(SevenZipPath, ProcessArgs.Join("a", "-mx1", zipPath, source), workingDir);
+        }
+
+        /// <summary>
+        /// Runs "7z e archive -ooutputDir -y" (flat extraction), without cmd.exe.
+        /// </summary>
+        public static ProcessOutput ExtractFlat(string archive, string outputDir)
+        {
+            string outDir = outputDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return GeneralUtilities.RunProcess(SevenZipPath, ProcessArgs.Join("e", archive, "-o" + outDir, "-y"), Path.GetDirectoryName(archive));
+        }
+
         // Progress callback: (percent, eta)
         public static Action<float, TimeSpan?> ExtractionProgressCallback { get; set; }
         public static Action<string> ExtractionStatusCallback { get; set; }
@@ -33,26 +53,89 @@ namespace AndroidSideloader.Utilities
             DoExtract(args);
         }
 
+        /// <summary>
+        /// Extracts a mirror game archive into <paramref name="stagingDir"/> (never straight into
+        /// <paramref name="destinationDir"/>), requires it to hold exactly one top-level folder named
+        /// <paramref name="gameName"/>, and moves that folder to destinationDir\gameName, replacing
+        /// any existing copy. Throws <see cref="ExtractionException"/> on any failure.
+        /// </summary>
+        public static void ExtractGameArchive(string sourceArchive, string stagingDir, string destinationDir, string gameName, string password)
+        {
+            string target;
+            try
+            {
+                if (!SafePaths.IsSafeName(gameName))
+                    throw new UnsafePathException($"Unsafe game name '{gameName}'.");
+                target = SafePaths.CombineUnder(destinationDir, gameName);
+
+                if (Directory.Exists(stagingDir))
+                    Directory.Delete(stagingDir, true);
+                Directory.CreateDirectory(stagingDir);
+            }
+            catch (Exception ex) when (ex is UnsafePathException || ex is IOException || ex is UnauthorizedAccessException)
+            {
+                _ = Logger.Log($"Cannot prepare extraction of '{gameName}': {ex.Message}", LogLevel.ERROR);
+                throw new ExtractionException(ex.Message);
+            }
+
+            ExtractFile(sourceArchive, stagingDir, password);
+
+            string[] dirs = Directory.GetDirectories(stagingDir);
+            string[] files = Directory.GetFiles(stagingDir);
+            if (files.Length != 0 || dirs.Length != 1 ||
+                !string.Equals(Path.GetFileName(dirs[0]), gameName, StringComparison.OrdinalIgnoreCase))
+            {
+                string found = string.Join(", ", dirs.Select(Path.GetFileName).Concat(files.Select(Path.GetFileName)).Take(5));
+                _ = Logger.Log($"Archive for '{gameName}' has an unexpected layout (top level: {found})", LogLevel.ERROR);
+                throw new ExtractionException($"The archive for {gameName} does not contain a single \"{gameName}\" folder.");
+            }
+
+            try
+            {
+                if (Directory.Exists(target))
+                {
+                    _ = Logger.Log($"Replacing existing game folder: {target}");
+                    Directory.Delete(target, true);
+                }
+                Directory.Move(dirs[0], target);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                _ = Logger.Log($"Cannot move extracted '{gameName}' into place: {ex.Message}", LogLevel.ERROR);
+                throw new ExtractionException($"Could not move the extracted game into place: {ex.Message}");
+            }
+        }
+
         private static string extractionError = null;
         private static bool errorMessageShown = false;
 
         private static void DoExtract(string args)
         {
-            if (!File.Exists(Path.Combine(Environment.CurrentDirectory, "7z.exe")) || !File.Exists(Path.Combine(Environment.CurrentDirectory, "7z.dll")))
+            string architecture = Environment.Is64BitOperatingSystem ? "64" : "";
+            string sevenZipExe = Path.Combine(Environment.CurrentDirectory, "7z.exe");
+            string sevenZipDll = Path.Combine(Environment.CurrentDirectory, "7z.dll");
+            bool sevenZipExeValid = Integrity.VerifySha256(sevenZipExe, Integrity.GetPinnedSha256($"7z{architecture}.exe"));
+            bool sevenZipDllValid = Integrity.VerifySha256(sevenZipDll, Integrity.GetPinnedSha256($"7z{architecture}.dll"));
+            if (!sevenZipExeValid || !sevenZipDllValid)
             {
-                _ = Logger.Log("Begin download 7-zip");
-                string architecture = Environment.Is64BitOperatingSystem ? "64" : "";
+                if (File.Exists(sevenZipExe)) File.Delete(sevenZipExe);
+                if (File.Exists(sevenZipDll)) File.Delete(sevenZipDll);
+                _ = Logger.Log("Missing or invalid 7-Zip binaries; downloading verified copies");
                 try
                 {
-                    // Use DNS fallback download method from GetDependencies
-                    GetDependencies.DownloadFileWithDnsFallback($"https://github.com/{MainForm.repo}/raw/{MainForm.repo_branch}/7z{architecture}.exe", "7z.exe");
-                    GetDependencies.DownloadFileWithDnsFallback($"https://github.com/{MainForm.repo}/raw/{MainForm.repo_branch}/7z{architecture}.dll", "7z.dll");
+                    // Use DNS fallback download method from GetDependencies, verified against pinned SHA-256
+                    GetDependencies.DownloadVerified($"https://github.com/{MainForm.repo}/raw/{MainForm.dependency_branch}/7z{architecture}.exe", Path.Combine(Environment.CurrentDirectory, "7z.exe"), $"7z{architecture}.exe");
+                    GetDependencies.DownloadVerified($"https://github.com/{MainForm.repo}/raw/{MainForm.dependency_branch}/7z{architecture}.dll", Path.Combine(Environment.CurrentDirectory, "7z.dll"), $"7z{architecture}.dll");
                 }
                 catch (Exception ex)
                 {
-                    _ = FlexibleMessageBox.Show(Program.form, $"You are unable to access the GitHub page with the Exception: {ex.Message}\nSome files may be missing (7z)");
+                    string reason = ex is IntegrityException
+                        ? $"The downloaded 7-Zip did not match its expected checksum and was deleted.\n{ex.Message}"
+                        : $"You are unable to access the GitHub page with the Exception: {ex.Message}\nSome files may be missing (7z)";
+                    _ = FlexibleMessageBox.Show(Program.form, reason);
                     _ = FlexibleMessageBox.Show(Program.form, "7z was unable to be downloaded\nRookie will now close");
                     Application.Exit();
+                    throw new ExtractionException("7-Zip is unavailable");
                 }
                 _ = Logger.Log("Complete download 7-zip");
             }
@@ -60,7 +143,7 @@ namespace AndroidSideloader.Utilities
             ProcessStartInfo pro = new ProcessStartInfo
             {
                 WindowStyle = ProcessWindowStyle.Hidden,
-                FileName = "7z.exe",
+                FileName = SevenZipPath,
                 Arguments = args,
                 CreateNoWindow = true,
                 UseShellExecute = false,
@@ -69,7 +152,8 @@ namespace AndroidSideloader.Utilities
                 RedirectStandardOutput = true
             };
 
-            _ = Logger.Log($"Extract: 7z {string.Join(" ", args.Split(' ').Where(a => !a.StartsWith("-p")))}");
+            // Remove the whole -p argument (quoted or not) so no part of the password reaches the log
+            _ = Logger.Log($"Extract: 7z {Regex.Replace(args, "\\s-p(\"[^\"]*\"|\\S*)", "")}");
 
             // Throttle percent reports
             float lastReportedPercent = -1;

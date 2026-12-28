@@ -67,7 +67,7 @@ namespace AndroidSideloader
             ApplyModernTheme();
 
             // Show version in title
-            _titleLabel.Text = $"Rookie Sideloader {Updater.LocalVersion}";
+            _titleLabel.Text = $"Rookie Sideloader {Updater.DisplayVersion}";
 
             // Check for existing valid configs before asking for a URL
             _hasExistingConfig = TryValidateExistingConfig();
@@ -576,12 +576,6 @@ namespace AndroidSideloader
                     url = "https://" + url;
                 }
 
-                System.Net.ServicePointManager.SecurityProtocol =
-                    System.Net.SecurityProtocolType.Tls |
-                    System.Net.SecurityProtocolType.Tls11 |
-                    System.Net.SecurityProtocolType.Tls12 |
-                    System.Net.SecurityProtocolType.Ssl3;
-
                 var request = DnsHelper.CreateWebRequest(url);
                 request.Timeout = 15000;
                 using (var response = request.GetResponse())
@@ -782,12 +776,11 @@ namespace AndroidSideloader
                     return false;
                 }
 
-                // Validate that BaseUri is a well-formed URL
-                if (!Uri.TryCreate(config.BaseUri, UriKind.Absolute, out Uri baseUri) ||
-                    (baseUri.Scheme != Uri.UriSchemeHttp && baseUri.Scheme != Uri.UriSchemeHttps))
+                // The mirror URL must be a well-formed https URL (the API key is never sent over http)
+                if (!MirrorKeyProvider.IsValidMirrorUri(config.BaseUri, out _))
                 {
-                    Logger.Log($"Existing config has an invalid BaseUri: {config.BaseUri}", LogLevel.WARNING);
-                    _configFailReason = "Existing config has an invalid server URL";
+                    Logger.Log($"Existing config has an invalid or non-https BaseUri: {config.BaseUri}", LogLevel.WARNING);
+                    _configFailReason = "Existing config's server URL must start with https://";
                     return false;
                 }
 
@@ -818,12 +811,6 @@ namespace AndroidSideloader
         {
             try
             {
-                System.Net.ServicePointManager.SecurityProtocol =
-                    System.Net.SecurityProtocolType.Tls |
-                    System.Net.SecurityProtocolType.Tls11 |
-                    System.Net.SecurityProtocolType.Tls12 |
-                    System.Net.SecurityProtocolType.Ssl3;
-
                 var request = DnsHelper.CreateWebRequest(url);
                 request.Method = "HEAD";
                 request.Timeout = 5000;
@@ -883,10 +870,9 @@ namespace AndroidSideloader
                 if (string.IsNullOrWhiteSpace(config.Password))
                     return "Config is missing the 'password' field";
 
-                // Validate that BaseUri is a well-formed URL
-                if (!Uri.TryCreate(config.BaseUri, UriKind.Absolute, out Uri baseUri) ||
-                    (baseUri.Scheme != Uri.UriSchemeHttp && baseUri.Scheme != Uri.UriSchemeHttps))
-                    return "Config has an invalid server URL";
+                // The mirror URL must be a well-formed https URL (the API key is never sent over http)
+                if (!MirrorKeyProvider.IsValidMirrorUri(config.BaseUri, out _))
+                    return "Config's server URL must start with https://";
 
                 // Note: we intentionally skip a connectivity test here.
                 // The user may be providing a new config precisely because the

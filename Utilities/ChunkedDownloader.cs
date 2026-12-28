@@ -6,6 +6,8 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -50,25 +52,108 @@ namespace AndroidSideloader.Utilities
             RegexOptions.Compiled);
 
         /// <summary>
+        /// The public-mirror API key this downloader's rclone proxy was started with (null for private mirrors).
+        /// </summary>
+        public string ApiKey { get; }
+
+        /// <summary>
+        /// True once the upstream mirror has answered 403. rclone logs the upstream error to stderr;
+        /// the loopback proxy itself answers our HttpClient with a 404/500, not the original 403.
+        /// </summary>
+        public bool UpstreamAuthFailed => _upstreamAuthFailed;
+        private volatile bool _upstreamAuthFailed;
+
+        /// <summary>True once the upstream mirror has answered 429 or a 5xx (seen in rclone's stderr).</summary>
+        public bool UpstreamThrottled => _upstreamThrottled;
+        private volatile bool _upstreamThrottled;
+
+        // Public mirror (public.json) rather than an rclone remote from download.config.
+        private readonly bool _isPublicMirror;
+        // Public mirror only: the MirrorGate slot held while this downloader's rclone proxy runs.
+        private IDisposable _mirrorSlot;
+        // Cancels the other in-flight files once the mirror has refused a request.
+        private CancellationTokenSource _abortCts;
+
+        // Random per-proxy credentials: other programs on this PC can reach the loopback port, but without
+        // these they can't use the proxy (and with it, the mirror key or the user's rclone remote).
+        private readonly string _proxyUser = RandomToken();
+        private readonly string _proxyPass = RandomToken();
+
+        private bool UpstreamRefused => _upstreamAuthFailed || _upstreamThrottled;
+
+        /// <summary>
         /// Creates a ChunkedDownloader for public mirrors.
         /// Starts an rclone serve http proxy targeting the <c>:http:</c> backend.
+        /// Obtains the API key via <see cref="MirrorKeyProvider"/>, which may do network I/O, and may wait
+        /// for a free <see cref="MirrorGate"/> slot — construct it off the UI thread.
+        /// Throws <see cref="InvalidOperationException"/> if the request must not be sent (see TryBuildRcloneArgs).
         /// </summary>
         public ChunkedDownloader(string baseUrl, string destinationDir)
         {
             _destinationDir = destinationDir;
             _settings = SettingsManager.Instance;
+            _isPublicMirror = true;
 
             var uri = new Uri(baseUrl.TrimEnd('/'));
             string baseOrigin = uri.GetLeftPart(UriPartial.Authority);
             string remotePath = uri.AbsolutePath.TrimStart('/');
 
-            string extraArgs = MainForm.PublicMirrorExtraArgs ?? "";
-            string rcloneArgs = $"serve http \":http:/{remotePath}\" --http-url {baseOrigin} --addr 127.0.0.1:0 --read-only {extraArgs}";
+            ApiKey = MirrorKeyProvider.GetApiKey();
+            // The key goes into rclone's environment, not onto its command line.
+            var mirrorEnv = new Dictionary<string, string>();
+            if (!MirrorKeyProvider.TryBuildRcloneArgs(ApiKey, baseUrl, mirrorEnv, out string extraArgs, out string argsError))
+                throw new InvalidOperationException(argsError);
+            string rcloneArgs = $"serve http {ProcessArgs.Quote(":http:/" + remotePath)} --http-url {ProcessArgs.Quote(baseOrigin)} --addr 127.0.0.1:0 --read-only {extraArgs}";
 
-            _baseUrl = StartRcloneProxy(rcloneArgs, null);
+            _mirrorSlot = MirrorGate.EnterProcessSlot()
+                ?? throw new InvalidOperationException("Too many public mirror requests are running; try again shortly.");
+            try
+            {
+                _baseUrl = StartRcloneProxy(rcloneArgs, null, mirrorEnv);
+            }
+            catch
+            {
+                ReleaseMirrorSlot();
+                throw;
+            }
 
-            _httpClient = new HttpClient();
-            _httpClient.Timeout = TimeSpan.FromMinutes(30);
+            _httpClient = CreateProxyClient();
+        }
+
+        // HttpClient for the local proxy, sending the proxy's per-session credentials on every request.
+        private HttpClient CreateProxyClient()
+        {
+            var client = new HttpClient { Timeout = TimeSpan.FromMinutes(30) };
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
+                Convert.ToBase64String(Encoding.ASCII.GetBytes(_proxyUser + ":" + _proxyPass)));
+            return client;
+        }
+
+        // A random URL-safe token for the proxy credentials.
+        private static string RandomToken()
+        {
+            byte[] bytes = new byte[24];
+            using (var rng = RandomNumberGenerator.Create())
+            {
+                rng.GetBytes(bytes);
+            }
+            return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        }
+
+        private void ReleaseMirrorSlot()
+        {
+            _mirrorSlot?.Dispose();
+            _mirrorSlot = null;
+        }
+
+        // Public mirror: once it refuses a request, retrying (or carrying on with other files) only adds
+        // more refused requests, so stop every transfer. Private remotes keep their normal retries.
+        private void AbortIfPublicMirror()
+        {
+            if (!_isPublicMirror)
+                return;
+            try { _abortCts?.Cancel(); }
+            catch (ObjectDisposedException) { }
         }
 
         /// <summary>
@@ -80,22 +165,22 @@ namespace AndroidSideloader.Utilities
             _destinationDir = destinationDir;
             _settings = SettingsManager.Instance;
 
-            string configArg = !string.IsNullOrEmpty(configPath) ? $"--config \"{configPath}\"" : "";
+            string configArg = !string.IsNullOrEmpty(configPath) ? "--config " + ProcessArgs.Quote(configPath) : "";
             string pwArg = !string.IsNullOrEmpty(password) ? "--ask-password=false" : "";
-            string rcloneArgs = $"serve http \"{remotePath}\" --addr 127.0.0.1:0 --read-only {configArg} {pwArg}";
+            string rcloneArgs = $"serve http {ProcessArgs.Quote(remotePath)} --addr 127.0.0.1:0 --read-only {configArg} {pwArg}";
 
             _baseUrl = StartRcloneProxy(rcloneArgs, password);
 
-            _httpClient = new HttpClient();
-            _httpClient.Timeout = TimeSpan.FromMinutes(30);
+            _httpClient = CreateProxyClient();
         }
 
         /// <summary>
         /// Starts <c>rclone serve http</c> on a random localhost port.
         /// Returns the local base URL (e.g. <c>http://127.0.0.1:12345</c>).
-        /// rclone handles TLS and proxy.
+        /// rclone handles TLS and proxy. The proxy requires this downloader's credentials, which are passed
+        /// in the environment rather than on the command line.
         /// </summary>
-        private string StartRcloneProxy(string rcloneArgs, string rclonePassword)
+        private string StartRcloneProxy(string rcloneArgs, string rclonePassword, IDictionary<string, string> extraEnvironment = null)
         {
             string rclonePath = Path.Combine(Environment.CurrentDirectory, "rclone", "rclone.exe");
             if (!File.Exists(rclonePath))
@@ -114,6 +199,18 @@ namespace AndroidSideloader.Utilities
             if (!string.IsNullOrEmpty(rclonePassword))
             {
                 psi.EnvironmentVariables["RCLONE_CONFIG_PASS"] = rclonePassword;
+            }
+
+            // serve http's --user / --pass
+            psi.Environment["RCLONE_USER"] = _proxyUser;
+            psi.Environment["RCLONE_PASS"] = _proxyPass;
+
+            if (extraEnvironment != null)
+            {
+                foreach (var variable in extraEnvironment)
+                {
+                    psi.Environment[variable.Key] = variable.Value;
+                }
             }
 
             // Mirror rclone proxy setup from RCLONE.setRcloneProxy
@@ -146,6 +243,17 @@ namespace AndroidSideloader.Utilities
             _rcloneProxyProcess.ErrorDataReceived += (s, e) =>
             {
                 if (e.Data == null) return;
+
+                if (MirrorKeyProvider.Is403(e.Data))
+                {
+                    _upstreamAuthFailed = true;
+                    AbortIfPublicMirror();
+                }
+                else if (_isPublicMirror && MirrorGate.IsThrottleOrServerError(e.Data))
+                {
+                    _upstreamThrottled = true;
+                    AbortIfPublicMirror();
+                }
 
                 var match = ProxyPortRegex.Match(e.Data);
                 if (match.Success)
@@ -200,13 +308,14 @@ namespace AndroidSideloader.Utilities
             string html = await _httpClient.GetStringAsync(listUrl).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
 
-            // Build the base URI for resolving absolute hrefs
+            // Build the base URI for resolving hrefs
             var baseUri = new Uri(listUrl);
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             var matches = HrefRegex.Matches(html);
             foreach (Match m in matches)
             {
-                string href = m.Groups[1].Value;
+                string href = WebUtility.HtmlDecode(m.Groups[1].Value);
 
                 // Skip parent directory links, query strings, directory entries,
                 // fragment-only anchors (rclone serve HTML icons like #file, #zip-folder),
@@ -216,31 +325,17 @@ namespace AndroidSideloader.Utilities
                     href.EndsWith("/"))
                     continue;
 
-                string fileName;
-                string fileUrl;
-
-                if (href.StartsWith("http://") || href.StartsWith("https://"))
+                if (!TryResolveListedFile(baseUri, href, out string fileUrl, out string fileName))
                 {
-                    // Fully qualified URL
-                    fileUrl = href;
-                    fileName = Uri.UnescapeDataString(href.Substring(href.LastIndexOf('/') + 1));
-                }
-                else if (href.StartsWith("/"))
-                {
-                    // Absolute path — resolve against the server origin
-                    var resolved = new Uri(baseUri, href);
-                    fileUrl = resolved.AbsoluteUri;
-                    fileName = Uri.UnescapeDataString(resolved.Segments[resolved.Segments.Length - 1]);
-                }
-                else
-                {
-                    // Relative path (most common)
-                    fileName = Uri.UnescapeDataString(href);
-                    fileUrl = _baseUrl + "/" + href;
-                }
-
-                if (string.IsNullOrEmpty(fileName) || fileName == "/")
+                    Logger.Log($"Ignoring unsafe entry in remote listing: {href}", LogLevel.WARNING);
                     continue;
+                }
+
+                if (!seenNames.Add(fileName))
+                {
+                    Logger.Log($"Ignoring duplicate entry in remote listing: {href}", LogLevel.WARNING);
+                    continue;
+                }
 
                 files.Add(new RemoteFileInfo
                 {
@@ -254,6 +349,9 @@ namespace AndroidSideloader.Utilities
             foreach (var file in files)
             {
                 ct.ThrowIfCancellationRequested();
+                // The mirror already refused a request: more HEADs would only be refused too.
+                if (_isPublicMirror && UpstreamRefused)
+                    break;
                 try
                 {
                     using (var request = new HttpRequestMessage(HttpMethod.Head, file.Url))
@@ -275,6 +373,50 @@ namespace AndroidSideloader.Utilities
         }
 
         /// <summary>
+        /// Resolves a listing href against the listing URL. Accepts it only if it stays on the
+        /// proxy's origin, names a file directly inside the listed folder (no sub-folders, no
+        /// "..", no query), and its unescaped name is a plain, safe file name.
+        /// </summary>
+        private static bool TryResolveListedFile(Uri listUri, string href, out string fileUrl, out string fileName)
+        {
+            fileUrl = null;
+            fileName = null;
+
+            if (!Uri.TryCreate(listUri, href, out Uri resolved))
+                return false;
+
+            if (!string.Equals(resolved.Scheme, listUri.Scheme, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(resolved.Host, listUri.Host, StringComparison.OrdinalIgnoreCase) ||
+                resolved.Port != listUri.Port ||
+                !string.IsNullOrEmpty(resolved.Query) ||
+                !string.IsNullOrEmpty(resolved.UserInfo))
+                return false;
+
+            string[] listSegments = listUri.Segments;
+            string[] segments = resolved.Segments;
+            if (segments.Length != listSegments.Length + 1)
+                return false;
+            for (int i = 0; i < listSegments.Length; i++)
+            {
+                if (!string.Equals(segments[i], listSegments[i], StringComparison.Ordinal))
+                    return false;
+            }
+
+            string name = Uri.UnescapeDataString(segments[segments.Length - 1]);
+            if (!SafePaths.IsSafeName(name))
+                return false;
+
+            fileUrl = resolved.GetLeftPart(UriPartial.Path);
+            fileName = name;
+            return true;
+        }
+
+        private string LocalPathFor(RemoteFileInfo file)
+        {
+            return SafePaths.CombineUnder(_destinationDir, file.Name);
+        }
+
+        /// <summary>
         /// Downloads all remote files to the destination directory with byte-level resume support.
         /// Returns a ProcessOutput compatible with the existing error-handling pipeline.
         /// </summary>
@@ -282,13 +424,26 @@ namespace AndroidSideloader.Utilities
             Action<DownloadProgressInfo> onProgress,
             CancellationToken ct)
         {
+            _abortCts?.Dispose();
+            _abortCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            CancellationToken userCt = ct;
+            ct = _abortCts.Token;
+            if (UpstreamRefused)
+                AbortIfPublicMirror();
+
             try
             {
                 Directory.CreateDirectory(_destinationDir);
 
                 var files = await ListRemoteFilesAsync(ct).ConfigureAwait(false);
+                if (_isPublicMirror && await RefusedAfterStderrFlushAsync(onlyIfAlreadySeen: true).ConfigureAwait(false))
+                    return MirrorRefusedOutput();
+
                 if (files.Count == 0)
                 {
+                    if (await AuthFailedAfterStderrFlushAsync().ConfigureAwait(false))
+                        return MirrorAuthFailedOutput();
+
                     Logger.Log("No files found in remote listing", LogLevel.WARNING);
                     return new ProcessOutput("", "directory not found");
                 }
@@ -299,7 +454,7 @@ namespace AndroidSideloader.Utilities
                 // Calculate already-downloaded bytes for resume
                 foreach (var file in files)
                 {
-                    string destPath = Path.Combine(_destinationDir, file.Name);
+                    string destPath = LocalPathFor(file);
                     if (File.Exists(destPath))
                     {
                         long existingSize = new FileInfo(destPath).Length;
@@ -320,7 +475,7 @@ namespace AndroidSideloader.Utilities
                 _completedFiles = 0;
                 foreach (var file in files)
                 {
-                    string destPath = Path.Combine(_destinationDir, file.Name);
+                    string destPath = LocalPathFor(file);
                     if (File.Exists(destPath) && file.Size > 0 && new FileInfo(destPath).Length >= file.Size)
                         _completedFiles++;
                 }
@@ -374,7 +529,7 @@ namespace AndroidSideloader.Utilities
                 foreach (var file in files)
                 {
                     ct.ThrowIfCancellationRequested();
-                    string destPath = Path.Combine(_destinationDir, file.Name);
+                    string destPath = LocalPathFor(file);
                     if (File.Exists(destPath) && file.Size > 0 && new FileInfo(destPath).Length >= file.Size)
                         continue;
                     tasks.Add(DownloadFileParallelAsync(file, semaphore, bytesCallback, ct));
@@ -386,6 +541,11 @@ namespace AndroidSideloader.Utilities
                 var errors = results.Where(r => r != null).ToList();
                 if (errors.Count > 0)
                 {
+                    if (await AuthFailedAfterStderrFlushAsync().ConfigureAwait(false))
+                        return MirrorAuthFailedOutput();
+                    if (_isPublicMirror && _upstreamThrottled)
+                        return MirrorRefusedOutput();
+
                     string combinedError = string.Join("\n", errors);
                     return new ProcessOutput("", combinedError);
                 }
@@ -406,13 +566,28 @@ namespace AndroidSideloader.Utilities
             }
             catch (OperationCanceledException)
             {
+                // Cancelled by the abort (mirror refused a request), not by the user.
+                if (!userCt.IsCancellationRequested && UpstreamRefused)
+                    return MirrorRefusedOutput();
                 return new ProcessOutput("", "Cancelled");
             }
             catch (HttpRequestException ex)
             {
                 Logger.Log($"HttpRequestException during download: {ex}", LogLevel.ERROR);
                 string msg = ex.Message.ToLower();
-                if (msg.Contains("403") || msg.Contains("429") || msg.Contains("quota"))
+                if (MirrorKeyProvider.Is403(ex.Message) || msg.Contains("403"))
+                {
+                    _upstreamAuthFailed = true;
+                }
+                if (await AuthFailedAfterStderrFlushAsync().ConfigureAwait(false))
+                {
+                    return MirrorAuthFailedOutput();
+                }
+                if (_upstreamThrottled)
+                {
+                    return MirrorRefusedOutput();
+                }
+                if (msg.Contains("429") || msg.Contains("quota"))
                 {
                     return new ProcessOutput("", "quota exceeded");
                 }
@@ -421,8 +596,43 @@ namespace AndroidSideloader.Utilities
             catch (Exception ex)
             {
                 Logger.Log($"Unexpected error during download: {ex}", LogLevel.ERROR);
+                if (await AuthFailedAfterStderrFlushAsync().ConfigureAwait(false))
+                {
+                    return MirrorAuthFailedOutput();
+                }
                 return new ProcessOutput("", $"Download error: {ex.Message}");
             }
+        }
+
+        // Only used on failure paths: rclone's stderr line about the upstream 403 can arrive
+        // slightly after the loopback proxy has answered, so give it a moment before deciding.
+        private async Task<bool> AuthFailedAfterStderrFlushAsync()
+        {
+            if (!_upstreamAuthFailed)
+                await Task.Delay(500).ConfigureAwait(false);
+            return _upstreamAuthFailed;
+        }
+
+        // Like AuthFailedAfterStderrFlushAsync, for 429/5xx as well. With onlyIfAlreadySeen it doesn't wait
+        // unless a refusal was already seen (used on the success path, where waiting would slow every download).
+        private async Task<bool> RefusedAfterStderrFlushAsync(bool onlyIfAlreadySeen = false)
+        {
+            if (!UpstreamRefused && !onlyIfAlreadySeen)
+                await Task.Delay(500).ConfigureAwait(false);
+            return UpstreamRefused;
+        }
+
+        // Worded so MainForm's existing quota handling (mirror switch) takes over if a key refresh doesn't help.
+        private static ProcessOutput MirrorAuthFailedOutput()
+        {
+            return new ProcessOutput("", "quota exceeded (mirror returned 403)");
+        }
+
+        private ProcessOutput MirrorRefusedOutput()
+        {
+            return _upstreamAuthFailed
+                ? MirrorAuthFailedOutput()
+                : new ProcessOutput("", "quota exceeded (mirror returned 429 or a server error)");
         }
 
         private async Task<string> DownloadFileParallelAsync(
@@ -450,7 +660,7 @@ namespace AndroidSideloader.Utilities
             Action<long> bytesCallback,
             CancellationToken ct)
         {
-            string destPath = Path.Combine(_destinationDir, file.Name);
+            string destPath = LocalPathFor(file);
 
             for (int attempt = 0; attempt <= MaxRetries; attempt++)
             {
@@ -467,6 +677,13 @@ namespace AndroidSideloader.Utilities
                 catch (Exception ex)
                 {
                     Logger.Log($"Download attempt {attempt + 1}/{MaxRetries + 1} failed for {file.Name}: {ex.Message}", LogLevel.WARNING);
+
+                    // Public mirror refused the request: no retries, and stop the other files too.
+                    if (_isPublicMirror && await RefusedAfterStderrFlushAsync().ConfigureAwait(false))
+                    {
+                        AbortIfPublicMirror();
+                        return $"Mirror refused {file.Name}: {ex.Message}";
+                    }
 
                     if (attempt >= MaxRetries)
                     {
@@ -577,6 +794,9 @@ namespace AndroidSideloader.Utilities
         {
             _httpClient?.Dispose();
             StopRcloneProxy();
+            ReleaseMirrorSlot();
+            _abortCts?.Dispose();
+            _abortCts = null;
         }
     }
 }

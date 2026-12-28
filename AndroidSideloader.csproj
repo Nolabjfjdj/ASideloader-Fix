@@ -160,12 +160,27 @@
     <Reference Include="System">
       <HintPath>..\..\..\..\..\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.5.2\System.dll</HintPath>
     </Reference>
+    <Reference Include="System.Buffers, Version=4.0.3.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
+      <HintPath>packages\System.Buffers.4.5.1\lib\net461\System.Buffers.dll</HintPath>
+    </Reference>
     <Reference Include="System.ComponentModel.Composition" />
     <Reference Include="System.Core" />
     <Reference Include="System.DirectoryServices" />
     <Reference Include="System.IO.Compression" />
     <Reference Include="System.Management" />
+    <Reference Include="System.Memory, Version=4.0.1.2, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
+      <HintPath>packages\System.Memory.4.5.5\lib\net461\System.Memory.dll</HintPath>
+    </Reference>
+    <Reference Include="System.Net.Http.WinHttpHandler, Version=8.0.0.3, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
+      <HintPath>packages\System.Net.Http.WinHttpHandler.8.0.3\lib\net462\System.Net.Http.WinHttpHandler.dll</HintPath>
+    </Reference>
     <Reference Include="System.Numerics" />
+    <Reference Include="System.Numerics.Vectors, Version=4.1.4.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
+      <HintPath>packages\System.Numerics.Vectors.4.5.0\lib\net46\System.Numerics.Vectors.dll</HintPath>
+    </Reference>
+    <Reference Include="System.Runtime.CompilerServices.Unsafe, Version=4.0.4.1, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
+      <HintPath>packages\System.Runtime.CompilerServices.Unsafe.4.5.3\lib\net461\System.Runtime.CompilerServices.Unsafe.dll</HintPath>
+    </Reference>
     <Reference Include="System.Runtime.InteropServices.RuntimeInformation, Version=4.0.1.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
       <HintPath>packages\System.Runtime.InteropServices.RuntimeInformation.4.3.0\lib\net45\System.Runtime.InteropServices.RuntimeInformation.dll</HintPath>
     </Reference>
@@ -178,6 +193,7 @@
       <HintPath>..\..\..\..\..\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.5.2\System.Drawing.dll</HintPath>
     </Reference>
     <Reference Include="System.Net.Http" />
+    <Reference Include="System.Security" />
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Xml" />
     <Reference Include="WindowsBase" />
@@ -185,6 +201,9 @@
   <ItemGroup>
     <Compile Include="ADB.cs" />
     <Compile Include="AdbCommandForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="CustomQuickCommandForm.cs">
       <SubType>Form</SubType>
     </Compile>
     <Compile Include="GalleryView.cs">
@@ -253,12 +272,18 @@
     <Compile Include="Utilities\DnsHelper.cs" />
     <Compile Include="Utilities\FileSystemUtilities.cs" />
     <Compile Include="Utilities\Logger.cs" />
+    <Compile Include="Utilities\MirrorGate.cs" />
+    <Compile Include="Utilities\MirrorKeyProvider.cs" />
+    <Compile Include="Utilities\Integrity.cs" />
+    <Compile Include="Utilities\ProcessArgs.cs" />
+    <Compile Include="Utilities\SafePaths.cs" />
     <Compile Include="QuestForm.cs">
       <SubType>Form</SubType>
     </Compile>
     <Compile Include="QuestForm.Designer.cs">
       <DependentUpon>QuestForm.cs</DependentUpon>
     </Compile>
+    <Compile Include="QuickCommands.cs" />
     <Compile Include="RCLONE.cs" />
     <Compile Include="SettingsForm.cs">
       <SubType>Form</SubType>
@@ -276,7 +301,6 @@
     </Compile>
     <Compile Include="Program.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
-    <Compile Include="Properties\ApiKey.cs" />
     <Compile Include="SelectFolder.cs" />
     <Compile Include="Utilities\SettingsManager.cs" />
     <Compile Include="Utilities\StringUtilities.cs" />
@@ -336,9 +360,6 @@
     <None Include="CleanupInstall.cmd">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <None Include="AddDefenderExceptions.ps1">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
     <None Include="version" />
   </ItemGroup>
   <ItemGroup>
@@ -374,6 +395,44 @@
     <Error Condition="!Exists('packages\Fody.6.8.1\build\Fody.targets')" Text="$([System.String]::Format('$(ErrorText)', 'packages\Fody.6.8.1\build\Fody.targets'))" />
     <Error Condition="!Exists('packages\Costura.Fody.5.7.0\build\Costura.Fody.props')" Text="$([System.String]::Format('$(ErrorText)', 'packages\Costura.Fody.5.7.0\build\Costura.Fody.props'))" />
     <Error Condition="!Exists('packages\Costura.Fody.5.7.0\build\Costura.Fody.targets')" Text="$([System.String]::Format('$(ErrorText)', 'packages\Costura.Fody.5.7.0\build\Costura.Fody.targets'))" />
+  </Target>
+  <!--
+    Public-mirror credentials (read at runtime by Utilities\MirrorKeyProvider.cs).
+    build.cmd puts them in the ROOKIE_CLIENT_ID / ROOKIE_BUILD_SECRET environment variables
+    (MSBuild exposes environment variables as properties) and passes /p:RookieEmbedCredentials=true.
+    With RookieEmbedCredentials=true, CLIENT_ID / BUILD_SECRET from the environment are used as a
+    fallback (CI). The attributes are written to a generated file in the intermediate folder, which
+    is deleted again right after compilation. Plain IDE builds embed nothing. Never commit the values.
+  -->
+  <Target Name="GenerateRookieApiKey" BeforeTargets="BeforeCompile">
+    <PropertyGroup>
+      <RookieApiKeyFile>$(IntermediateOutputPath)RookieApiKey.g.cs</RookieApiKeyFile>
+      <_RookieClientId>$([System.Environment]::GetEnvironmentVariable(`ROOKIE_CLIENT_ID`))</_RookieClientId>
+      <_RookieClientId Condition="'$(_RookieClientId)' == '' And '$(RookieEmbedCredentials)' == 'true'">$([System.Environment]::GetEnvironmentVariable(`CLIENT_ID`))</_RookieClientId>
+      <_RookieBuildSecret>$([System.Environment]::GetEnvironmentVariable(`ROOKIE_BUILD_SECRET`))</_RookieBuildSecret>
+      <_RookieBuildSecret Condition="'$(_RookieBuildSecret)' == '' And '$(RookieEmbedCredentials)' == 'true'">$([System.Environment]::GetEnvironmentVariable(`BUILD_SECRET`))</_RookieBuildSecret>
+    </PropertyGroup>
+    <Warning Condition="'$(RookieEmbedCredentials)' == 'true' And '$(_RookieClientId)' == ''" Text="CLIENT_ID not set in .env or environment. Public mirror will not work." />
+    <Warning Condition="'$(RookieEmbedCredentials)' == 'true' And '$(_RookieBuildSecret)' == ''" Text="BUILD_SECRET not set in .env or environment. Public mirror will not work." />
+    <ItemGroup Condition="'$(_RookieClientId)$(_RookieBuildSecret)' != ''">
+      <_RookieApiKeyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+        <_Parameter1>CLIENT_ID</_Parameter1>
+        <_Parameter2>$(_RookieClientId)</_Parameter2>
+      </_RookieApiKeyAttribute>
+      <_RookieApiKeyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+        <_Parameter1>BUILD_SECRET</_Parameter1>
+        <_Parameter2>$(_RookieBuildSecret)</_Parameter2>
+      </_RookieApiKeyAttribute>
+    </ItemGroup>
+    <Message Condition="'@(_RookieApiKeyAttribute)' != ''" Importance="high" Text="Embedding public mirror credentials into build..." />
+    <WriteCodeFragment Condition="'@(_RookieApiKeyAttribute)' != ''" Language="C#" AssemblyAttributes="@(_RookieApiKeyAttribute)" OutputFile="$(RookieApiKeyFile)" />
+    <ItemGroup Condition="'@(_RookieApiKeyAttribute)' != ''">
+      <Compile Include="$(RookieApiKeyFile)" />
+    </ItemGroup>
+  </Target>
+  <!-- Runs after compilation; build.cmd also calls it explicitly so a failed build leaves nothing behind. -->
+  <Target Name="ScrubRookieApiKey" AfterTargets="CoreCompile">
+    <Delete Files="$(IntermediateOutputPath)RookieApiKey.g.cs" />
   </Target>
   <PropertyGroup>
     <PreBuildEvent>

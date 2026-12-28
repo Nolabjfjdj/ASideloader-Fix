@@ -141,12 +141,24 @@ namespace AndroidSideloader.Utilities
         public int GalleryTileSize { get; set; } = 100;
         public string ConfigUrl { get; set; } = string.Empty;
 
+        // Public mirror key service (see MirrorKeyProvider)
+        public string MirrorInstallId { get; set; } = string.Empty;  // random, generated once per install
+        public string MirrorKeyCache { get; set; } = string.Empty;   // DPAPI-encrypted, CurrentUser scope
+        // Public mirror back-off after errors (see MirrorGate)
+        public DateTime MirrorBackoffUntil { get; set; }              // UTC; default = no back-off
+        public int MirrorBackoffLevel { get; set; } = 0;
+        public string MirrorBackoffConfigId { get; set; } = string.Empty;
+
         // Window state persistence
         public int WindowX { get; set; } = -1;
         public int WindowY { get; set; } = -1;
         public int WindowWidth { get; set; } = -1;
         public int WindowHeight { get; set; } = -1;
         public bool WindowMaximized { get; set; } = false;
+
+        // ADB command window
+        public bool AdbQuickCommandsExpanded { get; set; } = false;
+        public CustomQuickCommand[] CustomQuickCommands { get; set; } = new CustomQuickCommand[0];
 
         // Sort state persistence
         public int SortColumn { get; set; } = 0;
@@ -212,6 +224,17 @@ namespace AndroidSideloader.Utilities
             {
                 Debug.WriteLine($"Error loading settings: {ex.Message}");
                 CreateDefaultSettings();
+            }
+
+            // A hand-edited file must not break the ADB command window, nor reset the other settings
+            try
+            {
+                CustomQuickCommands = QuickCommands.SanitizeCustom(CustomQuickCommands);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Error loading custom quick commands: {ex.Message}");
+                CustomQuickCommands = new CustomQuickCommand[0];
             }
         }
 
@@ -285,11 +308,18 @@ namespace AndroidSideloader.Utilities
             UseGalleryView = true;
             GalleryTileSize = 100;
             ConfigUrl = string.Empty;
+            MirrorInstallId = string.Empty;
+            MirrorKeyCache = string.Empty;
+            MirrorBackoffUntil = default(DateTime);
+            MirrorBackoffLevel = 0;
+            MirrorBackoffConfigId = string.Empty;
             WindowX = -1;
             WindowY = -1;
             WindowWidth = -1;
             WindowHeight = -1;
             WindowMaximized = false;
+            AdbQuickCommandsExpanded = false;
+            CustomQuickCommands = new CustomQuickCommand[0];
             SortColumn = 0;
             SortAscending = true;
             QueuedGames = new string[0];
