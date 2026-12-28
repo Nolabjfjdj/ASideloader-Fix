@@ -23,3 +23,11 @@ jobs:
 
       - name: Build Release
         run: msbuild AndroidSideloader.sln /m /p:Configuration=Release /p:Platform="Any CPU" /p:SignManifests=false
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASideloader-Fix-Windows
+          path: bin/Release/AndroidSideloader.exe
+          if-no-files-found: error
+          retention-days: 14
