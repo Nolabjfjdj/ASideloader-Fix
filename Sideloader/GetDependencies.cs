@@ -37,7 +37,6 @@ namespace AndroidSideloader
                 if (!Integrity.VerifySha256("Rookie Offline.cmd", Integrity.GetPinnedSha256("Rookie Offline.cmd")))
                 {
                     if (File.Exists("Rookie Offline.cmd")) File.Delete("Rookie Offline.cmd");
-                {
                     currentAccessedWebsite = "github";
                     _ = Logger.Log($"Missing 'Rookie Offline.cmd'. Attempting to download from {currentAccessedWebsite}");
                     DownloadVerified(client, $"https://github.com/{MainForm.repo}/raw/{MainForm.dependency_branch}/Rookie%20Offline.cmd", "Rookie Offline.cmd", "Rookie Offline.cmd");
@@ -47,7 +46,6 @@ namespace AndroidSideloader
                 if (!Integrity.VerifySha256("CleanupInstall.cmd", Integrity.GetPinnedSha256("CleanupInstall.cmd")))
                 {
                     if (File.Exists("CleanupInstall.cmd")) File.Delete("CleanupInstall.cmd");
-                {
                     currentAccessedWebsite = "github";
                     _ = Logger.Log($"Missing 'CleanupInstall.cmd'. Attempting to download from {currentAccessedWebsite}");
                     DownloadVerified(client, $"https://github.com/{MainForm.repo}/raw/{MainForm.dependency_branch}/CleanupInstall.cmd", "CleanupInstall.cmd", "CleanupInstall.cmd");
