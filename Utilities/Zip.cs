@@ -111,10 +111,16 @@ namespace AndroidSideloader.Utilities
 
         private static void DoExtract(string args)
         {
-            if (!File.Exists(Path.Combine(Environment.CurrentDirectory, "7z.exe")) || !File.Exists(Path.Combine(Environment.CurrentDirectory, "7z.dll")))
+            string architecture = Environment.Is64BitOperatingSystem ? "64" : "";
+            string sevenZipExe = Path.Combine(Environment.CurrentDirectory, "7z.exe");
+            string sevenZipDll = Path.Combine(Environment.CurrentDirectory, "7z.dll");
+            bool sevenZipExeValid = Integrity.VerifySha256(sevenZipExe, Integrity.GetPinnedSha256($"7z{architecture}.exe"));
+            bool sevenZipDllValid = Integrity.VerifySha256(sevenZipDll, Integrity.GetPinnedSha256($"7z{architecture}.dll"));
+            if (!sevenZipExeValid || !sevenZipDllValid)
             {
-                _ = Logger.Log("Begin download 7-zip");
-                string architecture = Environment.Is64BitOperatingSystem ? "64" : "";
+                if (File.Exists(sevenZipExe)) File.Delete(sevenZipExe);
+                if (File.Exists(sevenZipDll)) File.Delete(sevenZipDll);
+                _ = Logger.Log("Missing or invalid 7-Zip binaries; downloading verified copies");
                 try
                 {
                     // Use DNS fallback download method from GetDependencies, verified against pinned SHA-256
